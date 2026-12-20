@@ -1,0 +1,17 @@
+# Cloudflare Tunnel ingress example for the home-hosted CityHeaven MCP.
+# Replace cityheaven-mcp.example.com with your own hostname and create the
+# DNS route, e.g.:
+#   cloudflared tunnel route dns <tunnel-name> cityheaven-mcp.example.com
+#
+# Notes:
+# - The MCP server itself checks the Bearer credential, so do not put a
+#   login wall in front of /mcp unless your client can pass it.
+# - If your zone has a WAF overseas-challenge rule, this hostname/path may
+#   need an exemption for your MCP client to reach it.
+tunnel: <tunnel-id>
+credentials-file: /path/to/<tunnel-id>.json
+
+ingress:
+  - hostname: cityheaven-mcp.example.com
+    service: http://127.0.0.1:8765
+  - service: http_status:404

@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""CityHeaven read-only core.
+
+Unofficial wrapper around public pages. No login, no cookies, no reservation.
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.1-20261220
+"""
+import html as html_mod
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from html.parser import HTMLParser
+
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.1-20261220"
+USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP; no-login)"
+ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
+# Only built-in area mapping: Yoshiwara = tokyo/A1311/A131101.
+KNOWN_AREAS = {"吉原": ("tokyo", "A1311", "A131101"), "yoshiwara": ("tokyo", "A1311", "A131101")}
+MATURE_KEYWORDS = ("熟女", "人妻", "若妻", "マダム", "熟妻")
+SHOP_SUBPAGES = {"girllist", "attend", "system", "diarylist", "shopevent", "shopmovie",
+                 "tenchochokuso", "platinummail", "A6ShopReservation"}
+
+
+class BlockedError(RuntimeError):
+    pass
+
+
+class FetchError(RuntimeError):
+    pass
+
+
+def _check_url(url):
+    p = urllib.parse.urlparse(url)
+    if p.scheme != "https" or p.hostname not in ALLOWED_HOSTS:
+        raise ValueError(f"only https CityHeaven URLs are allowed: {url}")
+    return url
+
+
+class HttpFetcher:
+    """Rate-limited (>=2s), cached, cookie-less GET fetcher. Stops on 403/429."""
+
+    def __init__(self, min_interval=2.0, cache_ttl=300):
+        self.min_interval = max(2.0, float(min_interval))
+        self.cache_ttl = cache_ttl
+        self._cache = {}
+        self._last = 0.0
+        self.request_count = 0
+
+    def __call__(self, url):
+        _check_url(url)
+        now = time.monotonic()
+        hit = self._cache.get(url)
+        if hit and now - hit[0] < self.cache_ttl:
+            return hit[1]
+        wait = self.min_interval - (now - self._last)
+        if self._last and wait > 0:
+            time.sleep(wait)
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                                    "Accept-Language": "ja"})
+        self._last = time.monotonic()
+        self.request_count += 1
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw = r.read()
+                charset = r.headers.get_content_charset() or "utf-8"
+        except urllib.error.HTTPError as e:
+            if e.code in (403, 429):
+                raise BlockedError(f"HTTP {e.code} for {url}; stopping, not retrying") from e
+            raise FetchError(f"HTTP {e.code} for {url}") from e
+        except urllib.error.URLError as e:
+            raise FetchError(f"fetch failed for {url}: {e.reason}") from e
+        text = raw.decode(charset, errors="replace")
+        self._cache[url] = (time.monotonic(), text)
+        return text
+
+
+# ---------- URL parsing / building ----------
+
+_GIRL_RE = re.compile(r"^/([^/]+)/([^/]+)/([^/]+)/([^/]+)/girlid-(\d+)/?$")
+_SHOP_RE = re.compile(r"^/([^/]+)/([^/]+)/([^/]+)/([^/]+)/?(?:([^/]+)/?)?$")
+
+
+def parse_girl_url(url):
+    p = urllib.parse.urlparse(url)
+    m = _GIRL_RE.match(p.path)
+    if not m:
+        raise ValueError(f"not a CityHeaven cast URL: {url}")
+    pref, a1, a2, shop, gid = m.groups()
+    return {"pref": pref, "area1": a1, "area2": a2, "shop": shop, "girl_id": gid,
+            "girl_url": f"https://www.cityheaven.net/{pref}/{a1}/{a2}/{shop}/girlid-{gid}/",
+            "shop_url": f"https://www.cityheaven.net/{pref}/{a1}/{a2}/{shop}/",
+            "calendar_url": f"https://yoyaku.cityheaven.net/calendar/{pref}/{a1}/{a2}/{shop}/1/{gid}?hv=n"}
+
+
+def parse_shop_url(url):
+    p = urllib.parse.urlparse(url)
+    m = _SHOP_RE.match(p.path)
+    if not m or m.group(4) in SHOP_SUBPAGES:
+        raise ValueError(f"not a CityHeaven shop URL: {url}")
+    pref, a1, a2, shop, sub = m.groups()
+    base = f"https://www.cityheaven.net/{pref}/{a1}/{a2}/{shop}/"
+    return {"pref": pref, "area1": a1, "area2": a2, "shop": shop, "shop_url": base,
+            "girllist_url": base + "girllist/", "attend_url": base + "attend/",
+            "system_url": base + "system/"}
+
+
+def resolve_area(args):
+    """Return (pref, area1, area2). Accepts area name (known only), codes, or area_url."""
+    if args.get("area_url"):
+        path = [s for s in urllib.parse.urlparse(args["area_url"]).path.split("/") if s]
+        if len(path) >= 3:
+            return tuple(path[:3])
+        raise ValueError("area_url must contain /{pref}/{area1}/{area2}/")
+    if args.get("pref") and args.get("area1") and args.get("area2"):
+        return args["pref"], args["area1"], args["area2"]
+    name = (args.get("area") or "吉原").strip()
+    if name in KNOWN_AREAS:
+        return KNOWN_AREAS[name]
+    raise ValueError(f"unknown area name {name!r}: pass pref/area1/area2 codes or area_url "
+                     f"(only yoshiwara is built in; list_areas is not implemented)")
+
+
+def area_url(pref, a1, a2):
+    return f"https://www.cityheaven.net/{pref}/{a1}/{a2}/"
+
+
+# ---------- HTML extraction ----------
+
+class _Segments(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.segments = []  # (href or None, text)
+        self.title = ""
+        self.meta_description = ""
+        self._href = None
+        self._in_title = False
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        d = dict(attrs)
+        if tag in ("script", "style"):
+            self._skip += 1
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "meta" and d.get("name") == "description":
+            self.meta_description = d.get("content", "")
+        elif tag == "a":
+            self._href = d.get("href")
+        elif tag == "img" and d.get("alt"):
+            self.segments.append((self._href, d["alt"]))
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style") and self._skip:
+            self._skip -= 1
+        elif tag == "title":
+            self._in_title = False
+        elif tag == "a":
+            self._href = None
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        t = re.sub(r"\s+", " ", data).strip()
+        if not t:
+            return
+        if self._in_title:
+            self.title += t
+        self.segments.append((self._href, t))
+
+
+def parse_page(html_text, base_url):
+    p = _Segments()
+    p.feed(html_text)
+    segs = [(urllib.parse.urljoin(base_url, h) if h else None, t) for h, t in p.segments]
+    return {"title": p.title.strip(), "meta_description": p.meta_description.strip(),
+            "segments": segs, "text": " ".join(t for _, t in segs)}
+
+
+def _context_entries(page, href_pred):
+    """Entries starting at matching links; context = following text until next match."""
+    entries, cur = [], None
+    for href, text in page["segments"]:
+        if href and href_pred(href):
+            if cur:
+                entries.append(cur)
+            cur = {"href": href, "anchor_text": text, "context_parts": [text]}
+        elif cur is not None:
+            if sum(len(x) for x in cur["context_parts"]) < 900:
+                cur["context_parts"].append(text)
+    if cur:
+        entries.append(cur)
+    for e in entries:
+        e["context"] = " ".join(e.pop("context_parts"))[:900]
+    return entries
+
+
+def _first_int(pattern, text):
+    m = re.search(pattern, text)
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def extract_profile_fields(text):
+    age = _first_int(r"[（(](\d{2})[）)]", text) or _first_int(r"(\d{2})\s*歳", text)
+    size = re.search(r"T\s*(\d{3})\D{0,4}B\s*(\d{2,3})\s*[（(]([A-Z])[）)]\D{0,4}W\s*(\d{2,3})\D{0,4}H\s*(\d{2,3})", text)
+    prices = [int(x.replace(",", "")) for x in re.findall(r"([\d,]{4,})\s*円", text)]
+    sched = re.search(r"(\d{1,2}:\d{2})\s*[~〜～\-－]\s*(\d{1,2}:\d{2})", text)
+    return {
+        "age": age,
+        "height_cm": int(size.group(1)) if size else _first_int(r"T\s*(\d{3})", text),
+        "bust_cm": int(size.group(2)) if size else None,
+        "cup": size.group(3) if size else None,
+        "waist_cm": int(size.group(4)) if size else None,
+        "hip_cm": int(size.group(5)) if size else None,
+        "min_price_yen": min(prices) if prices else None,
+        "review_count": _first_int(r"口コミ\D{0,6}?(\d+)\s*件", text),
+        "schedule_text": f"{sched.group(1)}-{sched.group(2)}" if sched else None,
+        "boosted": True if re.search(r"姫デコ|ブースト", text) else None,
+    }
+
+
+def _clean_name(anchor, context):
+    for cand in (anchor, context):
+        if not cand:
+            continue
+        m = re.search(r"「([^」]{1,30})」", cand)
+        if m:
+            return m.group(1).strip()
+        name = re.split(r"[（(]\d{2}[）)]|\d{2}\s*歳|T\s*\d{3}|\d{1,2}:\d{2}|口コミ|円", cand)[0]
+        name = re.sub(r"\s+", " ", name).strip(" ・|/-")
+        if name and len(name) <= 40:
+            return name
+    return None
+
+
+def extract_casts(page):
+    raw = _context_entries(page, lambda h: _GIRL_RE.match(urllib.parse.urlparse(h).path))
+    out, seen = [], {}
+    for e in raw:
+        info = parse_girl_url(e["href"])
+        entry = {"name": _clean_name(e["anchor_text"], e["context"]), **info,
+                 **extract_profile_fields(e["context"]), "context": e["context"]}
+        prev = seen.get(info["girl_id"])
+        if prev is None:
+            seen[info["girl_id"]] = len(out)
+            entry["site_order"] = len(out) + 1
+            out.append(entry)
+        elif len(e["context"]) > len(out[prev]["context"]):
+            entry["site_order"] = out[prev]["site_order"]
+            out[prev] = entry
+    return out
+
+
+def extract_shops(page):
+    def is_shop(h):
+        m = _SHOP_RE.match(urllib.parse.urlparse(h).path)
+        return bool(m) and m.group(4) not in SHOP_SUBPAGES and not m.group(4).startswith("girlid-")
+    raw = _context_entries(page, is_shop)
+    out, seen = [], {}
+    for e in raw:
+        info = parse_shop_url(e["href"])
+        entry = {"name": _clean_name(e["anchor_text"], e["context"]), **info,
+                 **extract_profile_fields(e["context"]), "context": e["context"]}
+        prev = seen.get(info["shop_url"])
+        if prev is None:
+            seen[info["shop_url"]] = len(out)
+            entry["site_order"] = len(out) + 1
+            out.append(entry)
+        elif len(e["context"]) > len(out[prev]["context"]):
+            entry["site_order"] = out[prev]["site_order"]
+            out[prev] = entry
+    return out
+
+
+# ---------- filtering / sorting ----------
+
+def apply_cast_filters(casts, args):
+    applied = {}
+    preset = args.get("preset")
+    age_max = args.get("age_max")
+    if preset == "young_only":
+        age_max = 29 if age_max is None else age_max
+        applied["preset"] = "young_only (mature keywords excluded; age_max default 29, configurable)"
+    if age_max is not None:
+        applied["age_max"] = age_max
+        casts = [c for c in casts if c.get("age") is None or c["age"] <= age_max]
+    if preset == "young_only":
+        casts = [c for c in casts if not any(k in (c.get("context") or "") for k in MATURE_KEYWORDS)]
+    if args.get("age_min") is not None:
+        casts = [c for c in casts if c.get("age") is None or c["age"] >= args["age_min"]]
+    if args.get("keyword"):
+        kw = args["keyword"]
+        casts = [c for c in casts if kw in (c.get("context") or "") or kw in (c.get("name") or "")]
+    if args.get("cup"):
+        casts = [c for c in casts if c.get("cup") == args["cup"]]
+    if args.get("height_min") is not None:
+        casts = [c for c in casts if c.get("height_cm") and c["height_cm"] >= args["height_min"]]
+    if args.get("height_max") is not None:
+        casts = [c for c in casts if c.get("height_cm") and c["height_cm"] <= args["height_max"]]
+    return casts, applied
+
+
+def sort_entries(entries, sort):
+    if not sort or sort == "site":
+        return entries
+    key = {"age_asc": ("age", False), "age_desc": ("age", True),
+           "price_asc": ("min_price_yen", False), "reviews_desc": ("review_count", True)}.get(sort)
+    if not key:
+        raise ValueError(f"unknown sort: {sort}")
+    field, desc = key
+    known = [e for e in entries if e.get(field) is not None]
+    unknown = [e for e in entries if e.get(field) is None]
+    known.sort(key=lambda e: e[field], reverse=desc)
+    return known + unknown
+
+
+def _limit(entries, args, default=30):
+    n = int(args.get("limit") or default)
+    return entries[:max(1, min(n, 100))]
+
+
+# ---------- availability (calendar get_result) ----------
+
+def extract_get_result(html_text):
+    # Real calendar pages (verified 2026-12-20) use a single-quoted JSON string:
+    #   var get_result = '{"commu_acp_status":[...]}'
+    m = re.search(r"get_result\s*=\s*'((?:\\.|[^'\\])*)'", html_text, re.S)
+    if m:
+        return json.loads(m.group(1).replace("\\'", "'"))
+    m = re.search(r"get_result\s*=\s*\"((?:\\.|[^\"\\])*)\"", html_text, re.S)
+    if m:
+        inner = json.loads('"' + m.group(1) + '"')
+        return json.loads(inner) if isinstance(inner, str) else inner
+    m = re.search(r"get_result\s*=\s*(\{.*?\})\s*;", html_text, re.S)
+    if m:
+        return json.loads(m.group(1))
+    return None
+
+
+_STATUS_MAP = [("ネット予約可", "net_reservable"), ("予約可", "net_reservable"),
+               ("TEL", "phone_only"), ("電話", "phone_only"),
+               ("待", "sold_out"), ("RESGIRL", "sold_out"),
+               ("NOTGIRL", "unavailable"), ("HID", "unavailable"),
+               ("完売", "sold_out"), ("満員", "sold_out"),
+               ("◎", "net_reservable"), ("○", "net_reservable"), ("◯", "net_reservable"),
+               ("△", "limited"), ("×", "sold_out"), ("✕", "sold_out"), ("✖", "sold_out"),
+               ("-", "unavailable"), ("－", "unavailable"), ("\u2010", "unavailable")]
+
+
+def _status_of(value):
+    s = str(value)
+    for needle, status in _STATUS_MAP:
+        if needle in s:
+            return status
+    return "unknown"
+
+
+_DATE_RE = re.compile(r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})")
+_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
+
+
+def normalize_slots(data):
+    """Best-effort normalization of unknown get_result shapes. Raw data is also returned."""
+    slots = []
+
+    def add(date, time_s, mark):
+        slots.append({"date": date, "time": time_s, "mark": str(mark), "status": _status_of(mark)})
+
+    def walk(node, date_ctx=None):
+        if isinstance(node, dict):
+            keys = {str(k).lower(): k for k in node}
+            date = date_ctx
+            for dk in ("date", "day", "ymd", "target_date"):
+                if dk in keys and _DATE_RE.search(str(node[keys[dk]])):
+                    y, mo, d = _DATE_RE.search(str(node[keys[dk]])).groups()
+                    date = f"{y}-{int(mo):02d}-{int(d):02d}"
+            time_v = next((node[keys[k]] for k in ("time", "start", "start_time", "hour") if k in keys), None)
+            mark_v = next((node[keys[k]] for k in ("acp_status_mark", "mark", "status", "state", "available", "symbol") if k in keys), None)
+            if date and time_v is not None and mark_v is not None:
+                tv = str(time_v).strip()
+                hm = re.match(r"^(\d{1,2})(\d{2})$", tv)  # real shape: "0800"
+                if hm:
+                    tv = f"{int(hm.group(1)):02d}:{hm.group(2)}"
+                if _TIME_RE.match(tv):
+                    add(date, tv, mark_v)
+                    return
+            for k, v in node.items():
+                ks = str(k)
+                dm = _DATE_RE.search(ks)
+                if dm:
+                    y, mo, d = dm.groups()
+                    walk(v, f"{y}-{int(mo):02d}-{int(d):02d}")
+                elif date and _TIME_RE.match(ks.strip()) and not isinstance(v, (dict, list)):
+                    add(date, ks.strip(), v)
+                else:
+                    walk(v, date)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, date_ctx)
+
+    walk(data)
+    slots.sort(key=lambda s: (s["date"], s["time"]))
+    return slots
+
+
+# ---------- client / tools ----------
+
+class CityHeavenClient:
+    def __init__(self, fetch=None):
+        self.fetch = fetch or HttpFetcher(
+            min_interval=float(os.environ.get("CITYHEAVEN_MIN_INTERVAL", "2")),
+            cache_ttl=float(os.environ.get("CITYHEAVEN_CACHE_TTL", "300")))
+
+    def _page(self, url):
+        return parse_page(self.fetch(_check_url(url)), url)
+
+    # tools -------------------------------------------------------------
+    def parse_girl_url(self, args):
+        return parse_girl_url(args["url"])
+
+    def get_cast(self, args):
+        info = parse_girl_url(args["url"])
+        page = self._page(info["girl_url"])
+        fields = extract_profile_fields(page["text"])
+        name = _clean_name("", page["title"]) or _clean_name("", page["meta_description"])
+        schedules = sorted(set(re.findall(r"\d{1,2}/\d{1,2}\D{0,8}?\d{1,2}:\d{2}\s*[~〜～\-－]\s*\d{1,2}:\d{2}",
+                                           page["text"])))[:14]
+        return {**info, "name": name, "title": page["title"],
+                "meta_description": page["meta_description"], **fields,
+                "schedule_texts": schedules}
+
+    def get_shop(self, args):
+        info = parse_shop_url(args["url"])
+        page = self._page(info["shop_url"])
+        courses = [{"minutes": int(m), "price_yen": int(p.replace(",", ""))}
+                   for m, p in re.findall(r"(\d{2,3})\s*分\D{0,12}?([\d,]{4,})\s*円", page["text"])]
+        seen, uniq = set(), []
+        for c in courses:
+            if (c["minutes"], c["price_yen"]) not in seen:
+                seen.add((c["minutes"], c["price_yen"])); uniq.append(c)
+        return {**info, "name": _clean_name("", page["title"]), "title": page["title"],
+                "meta_description": page["meta_description"],
+                **extract_profile_fields(page["text"]),
+                "courses_found": uniq[:20], "cast_links_on_page": len(extract_casts(page))}
+
+    def search_shops(self, args):
+        pref, a1, a2 = resolve_area(args)
+        url = area_url(pref, a1, a2)
+        shops = extract_shops(self._page(url))
+        # keep only shops in the requested area
+        shops = [s for s in shops if (s["pref"], s["area1"], s["area2"]) == (pref, a1, a2)]
+        if args.get("keyword"):
+            kw = args["keyword"]
+            shops = [s for s in shops if kw in (s.get("context") or "") or kw in (s.get("name") or "")]
+        if args.get("genre"):
+            shops = [s for s in shops if args["genre"] in (s.get("context") or "")]
+        if args.get("price_max") is not None:
+            shops = [s for s in shops if s.get("min_price_yen") is None
+                     or s["min_price_yen"] <= args["price_max"]]
+        if args.get("preset") == "young_only":
+            shops = [s for s in shops if not any(k in (s.get("context") or "") for k in MATURE_KEYWORDS)]
+        shops = sort_entries(shops, args.get("sort"))
+        return {"source_url": url, "route": "area listing page shop links (post-filtered)",
+                "count": len(shops), "shops": _limit(shops, args),
+                "note": "site_order is the site's order (paid placement may distort it); "
+                        "boosted is only set when paid-boost text is detectable"}
+
+    def list_shop_casts(self, args):
+        info = parse_shop_url(args["url"])
+        url = info["attend_url"] if args.get("attend_only") else info["girllist_url"]
+        casts = extract_casts(self._page(url))
+        casts, applied = apply_cast_filters(casts, args)
+        casts = sort_entries(casts, args.get("sort"))
+        return {"source_url": url, "shop": info, "filters_applied": applied,
+                "count": len(casts), "casts": _limit(casts, args, default=50)}
+
+    def search_casts(self, args):
+        if args.get("shop_url"):
+            result = self.list_shop_casts({**args, "url": args["shop_url"]})
+            result["route"] = "shop girllist page"
+            return result
+        pref, a1, a2 = resolve_area(args)
+        url = area_url(pref, a1, a2)
+        page = self._page(url)
+        casts = extract_casts(page)
+        route = "area listing page cast links"
+        max_shops = max(0, min(int(args.get("max_shops") or 3), 5))
+        if len(casts) < 5 and max_shops:
+            shops = [s for s in extract_shops(page)
+                     if (s["pref"], s["area1"], s["area2"]) == (pref, a1, a2)][:max_shops]
+            for s in shops:
+                casts += extract_casts(self._page(s["girllist_url"]))
+            route = f"area page + girllist of first {len(shops)} shops (max_shops={max_shops})"
+        # dedupe, keep first site order
+        dedup, seen = [], set()
+        for c in casts:
+            if c["girl_id"] not in seen:
+                seen.add(c["girl_id"]); c["site_order"] = len(dedup) + 1; dedup.append(c)
+        casts, applied = apply_cast_filters(dedup, args)
+        casts = sort_entries(casts, args.get("sort"))
+        return {"source_url": url, "route": route, "filters_applied": applied,
+                "count": len(casts), "casts": _limit(casts, args)}
+
+    def get_availability(self, args):
+        info = parse_girl_url(args["url"])
+        html_text = self.fetch(info["calendar_url"])
+        data = extract_get_result(html_text)
+        if data is None:
+            return {**info, "slots": [], "error": "get_result JS variable not found; page shape may have changed"}
+        slots = normalize_slots(data)
+        if args.get("date"):
+            slots = [s for s in slots if s["date"] == args["date"]]
+        raw = json.dumps(data, ensure_ascii=False)
+        return {**info, "slots": slots,
+                "open_slots": [s for s in slots if s["status"] in ("net_reservable", "limited")],
+                "raw_top_level_keys": list(data.keys())[:30] if isinstance(data, dict) else type(data).__name__,
+                "raw_get_result": raw if len(raw) <= 20000 else raw[:20000] + "...(truncated)"}
+
+    def find_available_casts(self, args):
+        max_checks = max(1, min(int(args.get("max_checks") or 10), 10))
+        search_args = {k: v for k, v in args.items()
+                       if k not in ("date", "time_from", "time_to", "max_checks")}
+        found = self.search_casts(search_args)
+        candidates = found["casts"][:max_checks]
+        results = []
+        for c in candidates:
+            try:
+                av = self.get_availability({"url": c["girl_url"], "date": args.get("date")})
+            except (BlockedError, FetchError) as e:
+                results.append({**c, "availability_error": str(e)})
+                if isinstance(e, BlockedError):
+                    break
+                continue
+            open_slots = av["open_slots"]
+            if args.get("time_from"):
+                open_slots = [s for s in open_slots if s["time"] >= args["time_from"]]
+            if args.get("time_to"):
+                open_slots = [s for s in open_slots if s["time"] <= args["time_to"]]
+            results.append({**c, "open_slots": open_slots,
+                            "slots_normalized": len(av["slots"])})
+        results.sort(key=lambda r: (0 if r.get("open_slots") else 1, r.get("site_order", 999)))
+        return {"route": found["route"], "filters_applied": found.get("filters_applied"),
+                "candidates_checked": len(candidates), "max_checks": max_checks,
+                "date": args.get("date"), "results": results,
+                "note": "availability checked only for top candidates after search/filter; "
+                        "empty open_slots with slots_normalized=0 means get_result shape was not normalized"}
+
+
+_AREA_PROPS = {"area": {"type": "string", "description": "Area name; only yoshiwara built in"},
+               "pref": {"type": "string"}, "area1": {"type": "string"}, "area2": {"type": "string"},
+               "area_url": {"type": "string"}}
+_CAST_FILTER_PROPS = {"preset": {"type": "string", "enum": ["young_only"],
+                                 "description": "Exclude mature keywords; age_max defaults to 29"},
+                      "age_min": {"type": "integer"}, "age_max": {"type": "integer"},
+                      "keyword": {"type": "string"}, "cup": {"type": "string"},
+                      "height_min": {"type": "integer"}, "height_max": {"type": "integer"},
+                      "sort": {"type": "string", "enum": ["site", "age_asc", "age_desc", "price_asc", "reviews_desc"]},
+                      "limit": {"type": "integer"}}
+
+
+def _schema(props, required=()):
+    return {"type": "object", "properties": props, "required": list(required),
+            "additionalProperties": False}
+
+
+TOOLS = [
+    {"name": "parse_girl_url", "description": "Parse a cast URL into ids and shop/calendar URLs (no network).",
+     "inputSchema": _schema({"url": {"type": "string"}}, ["url"])},
+    {"name": "search_shops", "description": "Search shops on an area listing page, post-filtered by keyword/genre/price.",
+     "inputSchema": _schema({**_AREA_PROPS, "keyword": {"type": "string"}, "genre": {"type": "string"},
+                             "price_max": {"type": "integer"}, "preset": {"type": "string", "enum": ["young_only"]},
+                             "sort": _CAST_FILTER_PROPS["sort"], "limit": {"type": "integer"}})},
+    {"name": "get_shop", "description": "Shop page summary: title, prices/courses found, cast link count.",
+     "inputSchema": _schema({"url": {"type": "string"}}, ["url"])},
+    {"name": "search_casts", "description": "Search casts via shop girllist or area page (+ up to max_shops shop girllists).",
+     "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
+                             "max_shops": {"type": "integer", "description": "0-5, default 3"}})},
+    {"name": "list_shop_casts", "description": "List casts of one shop (girllist, or attend with attend_only).",
+     "inputSchema": _schema({**_CAST_FILTER_PROPS, "url": {"type": "string"},
+                             "attend_only": {"type": "boolean"}}, ["url"])},
+    {"name": "get_cast", "description": "Cast page summary: name/age/size/schedule texts/review count.",
+     "inputSchema": _schema({"url": {"type": "string"}}, ["url"])},
+    {"name": "get_availability", "description": "Reservation calendar slots from get_result JS variable; raw included.",
+     "inputSchema": _schema({"url": {"type": "string"}, "date": {"type": "string", "description": "YYYY-MM-DD"}}, ["url"])},
+    {"name": "find_available_casts",
+     "description": "Composite: search/filter casts first, then availability-check top max_checks (<=10).",
+     "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
+                             "max_shops": {"type": "integer"}, "date": {"type": "string"},
+                             "time_from": {"type": "string", "description": "HH:MM"},
+                             "time_to": {"type": "string"}, "max_checks": {"type": "integer"}})},
+]
+
+
+def call_tool(client, name, args):
+    args = args or {}
+    fn = getattr(client, name, None)
+    if name not in {t["name"] for t in TOOLS} or fn is None:
+        raise ValueError(f"unknown tool: {name}")
+    return fn(args)

@@ -1,0 +1,22 @@
+# systemd USER unit example. Install:
+#   mkdir -p ~/.config/systemd/user ~/.config/cityheaven-mcp
+#   cp deploy/linux/cityheaven-mcp.service ~/.config/systemd/user/
+#   cp deploy/linux/cityheaven-mcp.env.example ~/.config/cityheaven-mcp/env
+#   chmod 600 ~/.config/cityheaven-mcp/env   # then put a real token in it
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now cityheaven-mcp
+# Adjust the ExecStart path to where you unpacked cityheaven-mcp/.
+[Unit]
+Description=CityHeaven read-only remote MCP (127.0.0.1:8765)
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/cityheaven-mcp/env
+ExecStart=/usr/bin/python3 %h/cityheaven-mcp/bin/cityheaven_http_mcp.py --host 127.0.0.1 --port 8765
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
