@@ -5,7 +5,7 @@ Unofficial wrapper. Read-only; no reservation or other account actions.
 Optional login (env CITYHEAVEN_EMAIL / CITYHEAVEN_PASSWORD) is used only
 for members-only girl-list sorts; session cookies stay in memory and
 credentials are never logged or returned.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.4-20261220
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.5-20261220
 """
 import html as html_mod
 import json
@@ -18,7 +18,7 @@ import urllib.request
 import http.cookiejar
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.4-20261220"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.5-20261220"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only area mapping grounded in a user-supplied URL: 吉原 = tokyo/A1311/A131101.
@@ -114,14 +114,23 @@ class HttpFetcher:
             self._cookie_jar.clear()
         url = f"https://www.cityheaven.net/{pref}/loginajax/"
         _check_url(url)
+        # The login endpoint rejects POSTs that arrive without cookies
+        # ("Cookieを有効にして下さい", observed live 2026-12-20): a plain
+        # GET first makes the site set its session cookies in our jar,
+        # which the POST then carries, like a browser opening the page
+        # before submitting the modal.
+        referer = f"https://www.cityheaven.net/{pref}/"
+        self._get(referer)
         data = urllib.parse.urlencode(
             {"user": self._email, "pass": self._password}).encode()
         req = urllib.request.Request(
             url, data=data, method="POST",
             headers={"User-Agent": USER_AGENT, "Accept-Language": "ja",
-                     "Content-Type": "application/x-www-form-urlencoded",
+                     "Accept": "application/json, text/javascript, */*; q=0.01",
+                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                      "X-Requested-With": "XMLHttpRequest",
-                     "Referer": f"https://www.cityheaven.net/{pref}/"})
+                     "Origin": "https://www.cityheaven.net",
+                     "Referer": referer})
         text = self._open(req, url)
         try:
             result = json.loads(text)

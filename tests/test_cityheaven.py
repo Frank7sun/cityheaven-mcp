@@ -215,20 +215,26 @@ class LoginTests(unittest.TestCase):
         return f, calls
 
     def test_login_posts_user_pass_and_sets_state(self):
-        f, calls = self._fetcher(['{"isLogin": true, "nickname": "x"}'],
+        f, calls = self._fetcher(['<html>pref top</html>',
+                                  '{"isLogin": true, "nickname": "x"}'],
                                  email="user@example.com", password="secret-pw")
         self.assertTrue(f.ensure_login("tokyo"))
         self.assertTrue(f.logged_in)
-        req = calls[0]
+        # Pre-GET first so the site sets session cookies (login POST
+        # without cookies is rejected: "Cookieを有効にして下さい").
+        self.assertEqual(calls[0].full_url, "https://www.cityheaven.net/tokyo/")
+        self.assertEqual(calls[0].get_method(), "GET")
+        req = calls[1]
         self.assertEqual(req.full_url, "https://www.cityheaven.net/tokyo/loginajax/")
         self.assertIn(b"user=user%40example.com", req.data)
         self.assertIn(b"pass=secret-pw", req.data)
         f.ensure_login("tokyo")  # cached state, no second POST
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)
 
     def test_login_failure_is_sanitized(self):
         from cityheaven_core import AuthError
-        f, _ = self._fetcher(['{"isLogin": false, "error_message": "bad login"}'],
+        f, _ = self._fetcher(['<html>pref top</html>',
+                              '{"isLogin": false, "error_message": "bad login"}'],
                              email="user@example.com", password="secret-pw")
         with self.assertRaises(AuthError) as cm:
             f.ensure_login("tokyo")
