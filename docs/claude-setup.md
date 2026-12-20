@@ -227,7 +227,7 @@ Run these in order, through Muse or the CLI (`bin/cityheaven_cli.py
 | `parse_girl_url` | `url` (required) | Offline. IDs + shop/calendar URLs. |
 | `search_shops` | `area` / `pref`+`area1`+`area2` / `area_url`, `keyword`, `genre`, `price_max`, `preset`, `sort`, `limit` | Only `yoshiwara` is built in as an area name. |
 | `get_shop` | `url` (required) | Price/course candidates, cast link count. |
-| `search_casts` | area args, `shop_url`, `max_pages` (1–5, default 3), cast filters | Area girl-list (女の子検索) across all shops, 100 casts/page; keyword ロリ maps to server-side typ503. `count` covers fetched pages only. |
+| `search_casts` | area args, `shop_url`, `site_sort`, `max_pages` (1–5, default 3), cast filters | Area girl-list (女の子検索) across all shops, 100 casts/page; keyword ロリ maps to server-side typ503. `count` covers fetched pages only. `site_sort: mygirl/access/service` are members-only and error; `ranking_daily` covers only the daily-ranking subset. |
 | `list_shop_casts` | `url` (required), `attend_only`, cast filters | One shop's cast list. |
 | `get_cast` | `url` (required) | Age/size/schedule texts, review count. |
 | `get_availability` | `url` (required), `date` | Normalized slots + raw calendar JSON. |

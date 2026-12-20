@@ -2,7 +2,7 @@
 """CityHeaven read-only core.
 
 Unofficial wrapper around public pages. No login, no cookies, no reservation.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.2-20261220
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.3-20261220
 """
 import html as html_mod
 import json
@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.2-20261220"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.3-20261220"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP; no-login)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only built-in area mapping: Yoshiwara = tokyo/A1311/A131101.
@@ -443,10 +443,43 @@ def _girl_list_typ(args):
     return None, None
 
 
-def girl_list_url(pref, a1, a2, typ=None, page=1):
+# Server-side sort segments, verified live 2026-12-20 from the girl-list sort
+# dropdown: 更新順 is the default (no segment); マイガール順 (mygirl01),
+# アクセス数順 (access01) and おすすめ順 (service01) are members-only
+# (triggerLoginModal, 会員限定) so this no-login wrapper refuses them.
+# デイリーランキング (ranking_daily01) is a public link but only covers the
+# daily-ranking subset (87 casts in Yoshiwara when checked), not all casts.
+SITE_SORT_SEGMENTS = {"updated": None, "ranking_daily": "ranking_daily01",
+                      "entrydate": "entrydate01",
+                      "bust_desc": "bust02", "bust_asc": "bust01",
+                      "height_desc": "height02", "height_asc": "height01",
+                      "age_desc": "age02", "age_asc": "age01"}
+MEMBERS_ONLY_SITE_SORTS = {"mygirl": "マイガール順", "access": "アクセス数順",
+                           "service": "おすすめ順"}
+
+
+def _site_sort_segment(args):
+    site_sort = args.get("site_sort")
+    if not site_sort:
+        return None
+    if site_sort in MEMBERS_ONLY_SITE_SORTS:
+        raise ValueError(
+            f"site_sort={site_sort} ({MEMBERS_ONLY_SITE_SORTS[site_sort]}) is "
+            "members-only on CityHeaven (login required); this read-only "
+            "no-login MCP cannot use it. Closest public sort: ranking_daily "
+            "(デイリーランキング, daily-ranking subset only).")
+    if site_sort not in SITE_SORT_SEGMENTS:
+        raise ValueError(f"unknown site_sort: {site_sort}; choose from "
+                         f"{sorted(SITE_SORT_SEGMENTS) + sorted(MEMBERS_ONLY_SITE_SORTS)}")
+    return SITE_SORT_SEGMENTS[site_sort]
+
+
+def girl_list_url(pref, a1, a2, typ=None, page=1, sort_segment=None):
     url = f"https://www.cityheaven.net/{pref}/{a1}/{a2}/girl-list/"
     if typ:
         url += typ + "/"
+    if sort_segment:
+        url += sort_segment + "/"
     if page and page > 1:
         url += f"{page}/"
     return url
@@ -530,10 +563,11 @@ class CityHeavenClient:
             return result
         pref, a1, a2 = resolve_area(args)
         typ, consumed_kw = _girl_list_typ(args)
+        sort_segment = _site_sort_segment(args)
         max_pages = max(1, min(int(args.get("max_pages") or 3), 5))
         casts, seen, pages_fetched = [], set(), 0
         for page_no in range(1, max_pages + 1):
-            url = girl_list_url(pref, a1, a2, typ, page_no)
+            url = girl_list_url(pref, a1, a2, typ, page_no, sort_segment)
             page_casts = extract_casts(self._page(url))
             pages_fetched += 1
             new = 0
@@ -549,8 +583,10 @@ class CityHeavenClient:
         casts, applied = apply_cast_filters(casts, filter_args)
         if typ:
             applied["girl_list_typ"] = typ
+        if args.get("site_sort"):
+            applied["site_sort"] = args["site_sort"]
         casts = sort_entries(casts, args.get("sort"))
-        return {"source_url": girl_list_url(pref, a1, a2, typ),
+        return {"source_url": girl_list_url(pref, a1, a2, typ, sort_segment=sort_segment),
                 "route": f"area girl-list (女の子検索) across all shops, "
                          f"{pages_fetched} page(s) fetched (max_pages={max_pages})",
                 "filters_applied": applied, "pages_fetched": pages_fetched,
@@ -620,6 +656,14 @@ def _schema(props, required=()):
             "additionalProperties": False}
 
 
+_SITE_SORT_PROP = {"type": "string",
+                   "enum": ["updated", "ranking_daily", "entrydate", "bust_desc",
+                            "bust_asc", "height_desc", "height_asc", "age_desc",
+                            "age_asc", "mygirl", "access", "service"],
+                   "description": "server-side girl-list order; mygirl/access/service "
+                                  "are members-only and error; ranking_daily covers "
+                                  "only the daily-ranking subset"}
+
 TOOLS = [
     {"name": "parse_girl_url", "description": "Parse a cast URL into ids and shop/calendar URLs (no network).",
      "inputSchema": _schema({"url": {"type": "string"}}, ["url"])},
@@ -633,6 +677,7 @@ TOOLS = [
      "description": "Search casts across all shops in an area via girl-list (女の子検索), "
                     "or one shop via shop_url. Keyword ロリ maps to server-side typ503.",
      "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
+                             "site_sort": _SITE_SORT_PROP,
                              "max_pages": {"type": "integer",
                                            "description": "girl-list pages to fetch, 1-5, default 3 (100 casts/page)"}})},
     {"name": "list_shop_casts", "description": "List casts of one shop (girllist, or attend with attend_only).",
@@ -645,6 +690,7 @@ TOOLS = [
     {"name": "find_available_casts",
      "description": "Composite: search/filter casts first, then availability-check top max_checks (<=10).",
      "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
+                             "site_sort": _SITE_SORT_PROP,
                              "max_pages": {"type": "integer"}, "date": {"type": "string"},
                              "time_from": {"type": "string", "description": "HH:MM"},
                              "time_to": {"type": "string"}, "max_checks": {"type": "integer"}})},

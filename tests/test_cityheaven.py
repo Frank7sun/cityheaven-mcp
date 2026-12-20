@@ -166,3 +166,22 @@ class GirlListTests(unittest.TestCase):
         self.assertEqual(out["filters_applied"]["girl_list_typ"], "typ503")
         self.assertEqual([c["name"] for c in out["casts"]], ["サンプルA", "サンプルB"])
         self.assertEqual(out["pages_fetched"], 1)
+
+
+class SiteSortTests(unittest.TestCase):
+    def test_ranking_daily_segment(self):
+        fetch = FakeFetch({"girl-list/ranking_daily01": fixture("girl-list.html")})
+        client = CityHeavenClient(fetch=fetch)
+        out = call_tool(client, "search_casts",
+                        {"area": "吉原", "preset": "young_only", "age_max": 23,
+                         "height_max": 155, "site_sort": "ranking_daily",
+                         "sort": "reviews_desc"})
+        self.assertIn("girl-list/ranking_daily01/", fetch.urls[0])
+        self.assertEqual(out["filters_applied"]["site_sort"], "ranking_daily")
+
+    def test_mygirl_is_members_only(self):
+        client = CityHeavenClient(fetch=FakeFetch({}))
+        with self.assertRaises(ValueError) as cm:
+            call_tool(client, "search_casts",
+                      {"area": "吉原", "site_sort": "mygirl"})
+        self.assertIn("members-only", str(cm.exception))

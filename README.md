@@ -17,7 +17,7 @@ client)? See the [Muse setup guide](docs/claude-setup.md).
 - `parse_girl_url` — cast URL to IDs, shop URL, and reservation-calendar URL (no network)
 - `search_shops` — search shops on an area listing page, post-filtered by keyword / genre / price
 - `get_shop` — shop page summary (price/course candidates, cast link count, etc.)
-- `search_casts` — search casts across all shops in an area via girl-list (女の子検索; keyword ロリ maps to server-side typ503, `max_pages` 1–5), or one shop via `shop_url`
+- `search_casts` — search casts across all shops in an area via girl-list, or one shop via `shop_url`
 - `list_shop_casts` — cast list for one shop (`attend_only` uses the attendance page)
 - `get_cast` — cast page summary (age / measurements / schedule text / review count)
 - `get_availability` — open slots from the reservation calendar's `get_result` (raw JSON included)
@@ -30,6 +30,12 @@ pass `pref` / `area1` / `area2` codes or an `area_url`.
 `preset: "young_only"` excludes mature-category keywords and defaults
 `age_max` to 29 (configurable; what was applied is reported in
 `filters_applied`).
+
+`search_casts` also accepts `site_sort` for server-side girl-list ordering
+(`updated`, `ranking_daily`, `entrydate`, bust/height/age ascending or
+descending). The my-girl, access-count, and recommended orderings are
+members-only on CityHeaven, so this no-login wrapper refuses them;
+`ranking_daily` is public but covers only the daily-ranking subset.
 
 Site ordering can be distorted by paid boost placement, so results keep
 `site_order` and can be re-sorted with
