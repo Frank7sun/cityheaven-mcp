@@ -9,6 +9,9 @@ No login, no cookies, no automatic booking.
 > 2 seconds between requests). If the terms prohibit scraping, that risk
 > is yours.
 
+Setting this up for Muse (Claude Code / Claude Desktop / a remote MCP
+client)? See the [Muse setup guide](docs/claude-setup.md).
+
 ## Tools
 
 - `parse_girl_url` — cast URL to IDs, shop URL, and reservation-calendar URL (no network)
