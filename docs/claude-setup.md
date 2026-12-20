@@ -4,8 +4,8 @@ A runbook for giving Muse (Claude Code, Claude Desktop, or any other MCP
 client) access to CityHeaven shop/cast search and reservation-calendar
 availability through this server.
 
-> Unofficial tool, not affiliated with CityHeaven. Read-only: no login, no
-> cookies, no automatic booking. Respect the site's terms of use and keep
+> Unofficial tool, not affiliated with CityHeaven. Read-only: no
+> automatic booking; login is optional (members-only sorts only). Respect the site's terms of use and keep
 > use personal and low-frequency (the server enforces at least 2 seconds
 > between live requests).
 
@@ -227,7 +227,7 @@ Run these in order, through Muse or the CLI (`bin/cityheaven_cli.py
 | `parse_girl_url` | `url` (required) | Offline. IDs + shop/calendar URLs. |
 | `search_shops` | `area` / `pref`+`area1`+`area2` / `area_url`, `keyword`, `genre`, `price_max`, `preset`, `sort`, `limit` | Only `yoshiwara` is built in as an area name. |
 | `get_shop` | `url` (required) | Price/course candidates, cast link count. |
-| `search_casts` | area args, `shop_url`, `site_sort`, `max_pages` (1–5, default 3), cast filters | Area girl-list (女の子検索) across all shops, 100 casts/page; keyword ロリ maps to server-side typ503. `count` covers fetched pages only. `site_sort: mygirl/access/service` are members-only and error; `ranking_daily` covers only the daily-ranking subset. |
+| `search_casts` | area args, `shop_url`, `site_sort`, `max_pages` (1–5, default 3), cast filters | Area girl-list (女の子検索) across all shops, 100 casts/page; keyword ロリ maps to server-side typ503. `count` covers fetched pages only. `site_sort: mygirl/access/service` are members-only and need optional login (below); `ranking_daily` covers only the daily-ranking subset. |
 | `list_shop_casts` | `url` (required), `attend_only`, cast filters | One shop's cast list. |
 | `get_cast` | `url` (required) | Age/size/schedule texts, review count. |
 | `get_availability` | `url` (required), `date` | Normalized slots + raw calendar JSON. |
@@ -253,7 +253,7 @@ a CityHeaven URL or a full `area_url`.
   only after search/filtering. Over a remote link keep `max_checks` at 5
   or less: each check is a live fetch at the 2-second interval, so large
   values run into client timeouts.
-- **Read-only, always.** No login, no cookies, no reservation submission.
+- **Read-only, always.** No reservation submission or other account actions. Optional login (below) only enables members-only sorts; session cookies stay in memory.
   If the user wants to book, hand them the cast/shop URL to book
   themselves.
 - **Ordering caveat**: site order can be distorted by paid boost

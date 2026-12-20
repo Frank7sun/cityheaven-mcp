@@ -2,7 +2,8 @@
 
 An unofficial, read-only MCP server for the public pages of CityHeaven
 (cityheaven.net). Python 3 standard library only, no pip dependencies.
-No login, no cookies, no automatic booking.
+No automatic booking. Login is optional and only used for
+members-only sorts (see below).
 
 > This is an unofficial tool, not affiliated with CityHeaven. Respect the
 > site's terms of use and keep it personal and low-frequency (at least
@@ -33,9 +34,23 @@ pass `pref` / `area1` / `area2` codes or an `area_url`.
 
 `search_casts` also accepts `site_sort` for server-side girl-list ordering
 (`updated`, `ranking_daily`, `entrydate`, bust/height/age ascending or
-descending). The my-girl, access-count, and recommended orderings are
-members-only on CityHeaven, so this no-login wrapper refuses them;
-`ranking_daily` is public but covers only the daily-ranking subset.
+descending, plus `mygirl` / `access` / `service`). The my-girl,
+access-count, and recommended orderings are members-only on CityHeaven
+and need the optional login below; `ranking_daily` is public but covers
+only the daily-ranking subset.
+
+## Optional login (members-only sorts)
+
+Set `CITYHEAVEN_EMAIL` and `CITYHEAVEN_PASSWORD` in the **server**
+environment to enable `site_sort: mygirl|access|service`. Login is lazy
+(only when such a sort is requested), session cookies stay in memory,
+and credentials are never logged or returned. On a Linux server, run
+`deploy/linux/set-cityheaven-credentials.sh` yourself: it prompts
+locally (hidden password input), writes only those two lines into the
+env file (mode 600, other lines preserved), and restarts the service.
+Never paste your password into chat or commit the env file. This is
+your own account at your own risk: automated access may violate the
+site's terms and could get the account restricted.
 
 Site ordering can be distorted by paid boost placement, so results keep
 `site_order` and can be re-sorted with
@@ -97,7 +112,8 @@ python3 bin/cityheaven_cli.py find_available_casts --args '{"area":"yoshiwara","
   default (`CITYHEAVEN_CACHE_TTL`).
 - Sends an identifiable User-Agent.
 - Stops immediately on 403/429; no retries, no evasion.
-- No automatic booking or login automation.
+- No automatic booking or other account actions; optional login
+  (above) is read-only and only for members-only sorts.
 
 ## Tests
 

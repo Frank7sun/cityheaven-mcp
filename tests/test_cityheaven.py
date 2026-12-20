@@ -179,9 +179,84 @@ class SiteSortTests(unittest.TestCase):
         self.assertIn("girl-list/ranking_daily01/", fetch.urls[0])
         self.assertEqual(out["filters_applied"]["site_sort"], "ranking_daily")
 
-    def test_mygirl_is_members_only(self):
+    def test_mygirl_without_login_support_errors(self):
+        from cityheaven_core import AuthError
         client = CityHeavenClient(fetch=FakeFetch({}))
-        with self.assertRaises(ValueError) as cm:
+        with self.assertRaises(AuthError) as cm:
             call_tool(client, "search_casts",
                       {"area": "吉原", "site_sort": "mygirl"})
         self.assertIn("members-only", str(cm.exception))
+
+class LoginTests(unittest.TestCase):
+    """Optional login (v2.4): mocked opener, no network, no real credentials."""
+
+    def _fetcher(self, responses, **kw):
+        from cityheaven_core import HttpFetcher
+        calls = []
+
+        class Resp:
+            def __init__(self, body):
+                self._b = body.encode()
+                self.headers = type("H", (), {"get_content_charset": lambda s: "utf-8"})()
+            def read(self):
+                return self._b
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(req)
+                return Resp(responses.pop(0))
+
+        f = HttpFetcher(min_interval=2.0, opener=Opener(), **kw)
+        f.min_interval = 0  # test only; production floor is enforced in __init__
+        return f, calls
+
+    def test_login_posts_user_pass_and_sets_state(self):
+        f, calls = self._fetcher(['{"isLogin": true, "nickname": "x"}'],
+                                 email="user@example.com", password="secret-pw")
+        self.assertTrue(f.ensure_login("tokyo"))
+        self.assertTrue(f.logged_in)
+        req = calls[0]
+        self.assertEqual(req.full_url, "https://www.cityheaven.net/tokyo/loginajax/")
+        self.assertIn(b"user=user%40example.com", req.data)
+        self.assertIn(b"pass=secret-pw", req.data)
+        f.ensure_login("tokyo")  # cached state, no second POST
+        self.assertEqual(len(calls), 1)
+
+    def test_login_failure_is_sanitized(self):
+        from cityheaven_core import AuthError
+        f, _ = self._fetcher(['{"isLogin": false, "error_message": "bad login"}'],
+                             email="user@example.com", password="secret-pw")
+        with self.assertRaises(AuthError) as cm:
+            f.ensure_login("tokyo")
+        self.assertIn("bad login", str(cm.exception))
+        self.assertNotIn("secret-pw", str(cm.exception))
+        self.assertNotIn("user@example.com", str(cm.exception))
+
+    def test_no_credentials_error_has_setup_instructions(self):
+        from cityheaven_core import AuthError, HttpFetcher
+        f = HttpFetcher(email="", password="")
+        with self.assertRaises(AuthError) as cm:
+            f.ensure_login("tokyo")
+        self.assertIn("CITYHEAVEN_EMAIL", str(cm.exception))
+        self.assertIn("set-cityheaven-credentials.sh", str(cm.exception))
+
+    def test_mygirl_search_logs_in_first(self):
+        class AuthFetch(FakeFetch):
+            def __init__(self, mapping):
+                super().__init__(mapping)
+                self.login_prefs = []
+            def ensure_login(self, pref="tokyo", force=False):
+                self.login_prefs.append(pref)
+                return True
+        fetch = AuthFetch({"girl-list/mygirl01": fixture("girl-list.html")})
+        client = CityHeavenClient(fetch=fetch)
+        out = call_tool(client, "search_casts",
+                        {"area": "吉原", "preset": "young_only", "age_max": 23,
+                         "height_max": 155, "site_sort": "mygirl"})
+        self.assertEqual(fetch.login_prefs, ["tokyo"])
+        self.assertIn("girl-list/mygirl01/", fetch.urls[0])
+        self.assertEqual(out["filters_applied"]["site_sort"], "mygirl")

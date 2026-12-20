@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""CityHeaven read-only core.
+"""CityHeaven (シティヘブンネット) read-only core.
 
-Unofficial wrapper around public pages. No login, no cookies, no reservation.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.3-20261220
+Unofficial wrapper. Read-only; no reservation or other account actions.
+Optional login (env CITYHEAVEN_EMAIL / CITYHEAVEN_PASSWORD) is used only
+for members-only girl-list sorts; session cookies stay in memory and
+credentials are never logged or returned.
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.4-20261220
 """
 import html as html_mod
 import json
@@ -12,12 +15,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import http.cookiejar
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.3-20261220"
-USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP; no-login)"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.4-20261220"
+USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
-# Only built-in area mapping: Yoshiwara = tokyo/A1311/A131101.
+# Only area mapping grounded in a user-supplied URL: 吉原 = tokyo/A1311/A131101.
 KNOWN_AREAS = {"吉原": ("tokyo", "A1311", "A131101"), "yoshiwara": ("tokyo", "A1311", "A131101")}
 MATURE_KEYWORDS = ("熟女", "人妻", "若妻", "マダム", "熟妻")
 SHOP_SUBPAGES = {"girllist", "attend", "system", "diarylist", "shopevent", "shopmovie",
@@ -32,6 +36,10 @@ class FetchError(RuntimeError):
     pass
 
 
+class AuthError(RuntimeError):
+    """Login unavailable or failed. Messages never contain credentials."""
+
+
 def _check_url(url):
     p = urllib.parse.urlparse(url)
     if p.scheme != "https" or p.hostname not in ALLOWED_HOSTS:
@@ -40,41 +48,117 @@ def _check_url(url):
 
 
 class HttpFetcher:
-    """Rate-limited (>=2s), cached, cookie-less GET fetcher. Stops on 403/429."""
+    """Rate-limited (>=2s), cached fetcher. Stops on 403/429.
 
-    def __init__(self, min_interval=2.0, cache_ttl=300):
+    Optional login: if CITYHEAVEN_EMAIL and CITYHEAVEN_PASSWORD are set in
+    the process environment, ensure_login() POSTs them to the site's own
+    login endpoint (/{pref}/loginajax/, fields user/pass, JSON isLogin --
+    shape verified from the public login modal/JS 2026-12-20, no CAPTCHA
+    or CSRF token in the form) and keeps session cookies in memory only.
+    Login happens lazily, only for members-only sorts. Credentials and
+    cookies are never logged, cached to disk, or included in errors.
+    """
+
+    def __init__(self, min_interval=2.0, cache_ttl=300, opener=None,
+                 email=None, password=None):
         self.min_interval = max(2.0, float(min_interval))
         self.cache_ttl = cache_ttl
         self._cache = {}
         self._last = 0.0
         self.request_count = 0
+        self._email = email if email is not None else os.environ.get("CITYHEAVEN_EMAIL")
+        self._password = (password if password is not None
+                          else os.environ.get("CITYHEAVEN_PASSWORD"))
+        self._cookie_jar = http.cookiejar.CookieJar()
+        self._opener = opener or urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self._cookie_jar))
+        self.logged_in = False
 
-    def __call__(self, url):
-        _check_url(url)
-        now = time.monotonic()
-        hit = self._cache.get(url)
-        if hit and now - hit[0] < self.cache_ttl:
-            return hit[1]
-        wait = self.min_interval - (now - self._last)
+    @property
+    def has_credentials(self):
+        return bool(self._email and self._password)
+
+    def _throttle(self):
+        wait = self.min_interval - (time.monotonic() - self._last)
         if self._last and wait > 0:
             time.sleep(wait)
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
-                                                    "Accept-Language": "ja"})
         self._last = time.monotonic()
         self.request_count += 1
+
+    def _open(self, req, url_for_error):
+        self._throttle()
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with self._opener.open(req, timeout=30) as r:
                 raw = r.read()
                 charset = r.headers.get_content_charset() or "utf-8"
         except urllib.error.HTTPError as e:
             if e.code in (403, 429):
-                raise BlockedError(f"HTTP {e.code} for {url}; stopping, not retrying") from e
-            raise FetchError(f"HTTP {e.code} for {url}") from e
+                raise BlockedError(f"HTTP {e.code} for {url_for_error}; stopping, not retrying") from e
+            raise FetchError(f"HTTP {e.code} for {url_for_error}") from e
         except urllib.error.URLError as e:
-            raise FetchError(f"fetch failed for {url}: {e.reason}") from e
-        text = raw.decode(charset, errors="replace")
-        self._cache[url] = (time.monotonic(), text)
+            raise FetchError(f"fetch failed for {url_for_error}: {e.reason}") from e
+        return raw.decode(charset, errors="replace")
+
+    def ensure_login(self, pref="tokyo", force=False):
+        """Log in with env credentials if needed. Raises AuthError (sanitized)."""
+        if self.logged_in and not force:
+            return True
+        if not self.has_credentials:
+            raise AuthError(
+                "members-only sort requires login, but CITYHEAVEN_EMAIL / "
+                "CITYHEAVEN_PASSWORD are not set in the server environment. "
+                "On the server run set-cityheaven-credentials.sh (it prompts "
+                "locally; credentials never pass through chat), then retry.")
+        if force:
+            self.logged_in = False
+            self._cookie_jar.clear()
+        url = f"https://www.cityheaven.net/{pref}/loginajax/"
+        _check_url(url)
+        data = urllib.parse.urlencode(
+            {"user": self._email, "pass": self._password}).encode()
+        req = urllib.request.Request(
+            url, data=data, method="POST",
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "ja",
+                     "Content-Type": "application/x-www-form-urlencoded",
+                     "X-Requested-With": "XMLHttpRequest",
+                     "Referer": f"https://www.cityheaven.net/{pref}/"})
+        text = self._open(req, url)
+        try:
+            result = json.loads(text)
+        except ValueError:
+            raise AuthError("CityHeaven login returned a non-JSON response; "
+                            "login flow may have changed") from None
+        if not result.get("isLogin"):
+            msg = re.sub(r"<[^>]+>", "", str(result.get("error_message") or "")).strip()
+            raise AuthError("CityHeaven login failed"
+                            + (f": {msg[:200]}" if msg else
+                               " (check the credentials set on the server)"))
+        self.logged_in = True
+        self._cache.clear()  # pages differ when logged in
+        return True
+
+    def __call__(self, url):
+        _check_url(url)
+        now = time.monotonic()
+        key = (url, self.logged_in)
+        hit = self._cache.get(key)
+        if hit and now - hit[0] < self.cache_ttl:
+            return hit[1]
+        text = self._get(url)
+        # Session expired mid-use: a members-only sort page falls back to
+        # the login modal. Re-login once and refetch.
+        if (self.logged_in and "triggerLoginModal" in text
+                and any(seg in url for seg in MEMBERS_SORT_SEGMENTS.values())):
+            pref = urllib.parse.urlparse(url).path.strip("/").split("/")[0]
+            self.ensure_login(pref, force=True)
+            text = self._get(url)
+        self._cache[(url, self.logged_in)] = (time.monotonic(), text)
         return text
+
+    def _get(self, url):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
+                                                    "Accept-Language": "ja"})
+        return self._open(req, url)
 
 
 # ---------- URL parsing / building ----------
@@ -120,7 +204,7 @@ def resolve_area(args):
     if name in KNOWN_AREAS:
         return KNOWN_AREAS[name]
     raise ValueError(f"unknown area name {name!r}: pass pref/area1/area2 codes or area_url "
-                     f"(only yoshiwara is built in; list_areas is not implemented)")
+                     f"(only 吉原 is built in; list_areas is not implemented)")
 
 
 def area_url(pref, a1, a2):
@@ -446,7 +530,7 @@ def _girl_list_typ(args):
 # Server-side sort segments, verified live 2026-12-20 from the girl-list sort
 # dropdown: 更新順 is the default (no segment); マイガール順 (mygirl01),
 # アクセス数順 (access01) and おすすめ順 (service01) are members-only
-# (triggerLoginModal, 会員限定) so this no-login wrapper refuses them.
+# (triggerLoginModal, 会員限定) and require optional login (see HttpFetcher).
 # デイリーランキング (ranking_daily01) is a public link but only covers the
 # daily-ranking subset (87 casts in Yoshiwara when checked), not all casts.
 SITE_SORT_SEGMENTS = {"updated": None, "ranking_daily": "ranking_daily01",
@@ -456,6 +540,8 @@ SITE_SORT_SEGMENTS = {"updated": None, "ranking_daily": "ranking_daily01",
                       "age_desc": "age02", "age_asc": "age01"}
 MEMBERS_ONLY_SITE_SORTS = {"mygirl": "マイガール順", "access": "アクセス数順",
                            "service": "おすすめ順"}
+MEMBERS_SORT_SEGMENTS = {"mygirl": "mygirl01", "access": "access01",
+                         "service": "service01"}
 
 
 def _site_sort_segment(args):
@@ -463,11 +549,7 @@ def _site_sort_segment(args):
     if not site_sort:
         return None
     if site_sort in MEMBERS_ONLY_SITE_SORTS:
-        raise ValueError(
-            f"site_sort={site_sort} ({MEMBERS_ONLY_SITE_SORTS[site_sort]}) is "
-            "members-only on CityHeaven (login required); this read-only "
-            "no-login MCP cannot use it. Closest public sort: ranking_daily "
-            "(デイリーランキング, daily-ranking subset only).")
+        return MEMBERS_SORT_SEGMENTS[site_sort]
     if site_sort not in SITE_SORT_SEGMENTS:
         raise ValueError(f"unknown site_sort: {site_sort}; choose from "
                          f"{sorted(SITE_SORT_SEGMENTS) + sorted(MEMBERS_ONLY_SITE_SORTS)}")
@@ -564,6 +646,14 @@ class CityHeavenClient:
         pref, a1, a2 = resolve_area(args)
         typ, consumed_kw = _girl_list_typ(args)
         sort_segment = _site_sort_segment(args)
+        if args.get("site_sort") in MEMBERS_ONLY_SITE_SORTS:
+            ensure = getattr(self.fetch, "ensure_login", None)
+            if ensure is None:
+                raise AuthError(
+                    f"site_sort={args['site_sort']} is members-only and this "
+                    "fetcher has no login support; set CITYHEAVEN_EMAIL / "
+                    "CITYHEAVEN_PASSWORD in the server environment.")
+            ensure(pref)  # raises AuthError with setup instructions if unset
         max_pages = max(1, min(int(args.get("max_pages") or 3), 5))
         casts, seen, pages_fetched = [], set(), 0
         for page_no in range(1, max_pages + 1):
@@ -661,8 +751,9 @@ _SITE_SORT_PROP = {"type": "string",
                             "bust_asc", "height_desc", "height_asc", "age_desc",
                             "age_asc", "mygirl", "access", "service"],
                    "description": "server-side girl-list order; mygirl/access/service "
-                                  "are members-only and error; ranking_daily covers "
-                                  "only the daily-ranking subset"}
+                                  "are members-only and need optional login via "
+                                  "CITYHEAVEN_EMAIL/CITYHEAVEN_PASSWORD server env; "
+                                  "ranking_daily covers only the daily-ranking subset"}
 
 TOOLS = [
     {"name": "parse_girl_url", "description": "Parse a cast URL into ids and shop/calendar URLs (no network).",
