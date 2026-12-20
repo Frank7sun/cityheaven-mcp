@@ -60,7 +60,7 @@ class HttpMcpTests(unittest.TestCase):
         status, body = self.request("GET", "/healthz")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {"status": "ok", "build": BUILD_TAG})
-        self.assertIn("v2.5-20261220", BUILD_TAG)
+        self.assertIn("v2.6-20261220", BUILD_TAG)
 
     def test_auth_required(self):
         for token in (None, "wrong-" + "y" * 32):

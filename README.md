@@ -22,7 +22,7 @@ client)? See the [Muse setup guide](docs/claude-setup.md).
 - `list_shop_casts` — cast list for one shop (`attend_only` uses the attendance page)
 - `get_cast` — cast page summary (age / measurements / schedule text / review count)
 - `get_availability` — open slots from the reservation calendar's `get_result` (raw JSON included)
-- `find_available_casts` — search/filter first, then check availability for at most the top 10 candidates
+- `find_available_casts` (set `only_available: true` to return only casts with open slots) — search/filter first, then check availability for at most the top 10 candidates
 
 Only the Yoshiwara area (tokyo/A1311/A131101) is built in. For other areas,
 pass `pref` / `area1` / `area2` codes or an `area_url`.

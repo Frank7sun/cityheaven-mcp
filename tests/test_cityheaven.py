@@ -94,6 +94,23 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(out["results"][0]["name"], "あい")
         self.assertEqual([s["time"] for s in out["results"][0]["open_slots"]], ["17:00"])
 
+    def test_find_available_only_available(self):
+        out = call_tool(self.client, "find_available_casts",
+                        {"shop_url": "https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/",
+                         "preset": "young_only", "date": "2026-12-28",
+                         "time_from": "17:00", "time_to": "17:00",
+                         "only_available": True, "max_checks": 5})
+        self.assertTrue(out["only_available"])
+        self.assertEqual(out["available_count"], len(out["results"]))
+        self.assertTrue(all(r["open_slots"] for r in out["results"]))
+
+    def test_availability_error_has_open_slots(self):
+        client = CityHeavenClient(fetch=FakeFetch({"calendar": "<html>no data</html>"}))
+        out = call_tool(client, "get_availability", {"url": GIRL, "date": "2026-12-28"})
+        self.assertEqual(out["slots"], [])
+        self.assertEqual(out["open_slots"], [])
+        self.assertIn("error", out)
+
 
 class McpSmokeTests(unittest.TestCase):
     def test_protocol(self):

@@ -231,7 +231,7 @@ Run these in order, through Muse or the CLI (`bin/cityheaven_cli.py
 | `list_shop_casts` | `url` (required), `attend_only`, cast filters | One shop's cast list. |
 | `get_cast` | `url` (required) | Age/size/schedule texts, review count. |
 | `get_availability` | `url` (required), `date` | Normalized slots + raw calendar JSON. |
-| `find_available_casts` | area/shop args, cast filters, `date`, `time_from`, `time_to`, `max_checks` | Filters first, then availability-checks top candidates only. |
+| `find_available_casts` (set `only_available: true` to return only casts with open slots) | area/shop args, cast filters, `date`, `time_from`, `time_to`, `max_checks` | Filters first, then availability-checks top candidates only. |
 
 Cast filters shared by the search tools: `preset: "young_only"` (excludes
 mature-category keywords, defaults `age_max` to 29), `age_min`, `age_max`,

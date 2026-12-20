@@ -5,7 +5,7 @@ Unofficial wrapper. Read-only; no reservation or other account actions.
 Optional login (env CITYHEAVEN_EMAIL / CITYHEAVEN_PASSWORD) is used only
 for members-only girl-list sorts; session cookies stay in memory and
 credentials are never logged or returned.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.5-20261220
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.6-20261220
 """
 import html as html_mod
 import json
@@ -18,7 +18,7 @@ import urllib.request
 import http.cookiejar
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.5-20261220"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.6-20261220"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only area mapping grounded in a user-supplied URL: 吉原 = tokyo/A1311/A131101.
@@ -698,7 +698,8 @@ class CityHeavenClient:
         html_text = self.fetch(info["calendar_url"])
         data = extract_get_result(html_text)
         if data is None:
-            return {**info, "slots": [], "error": "get_result JS variable not found; page shape may have changed"}
+            return {**info, "slots": [], "open_slots": [],
+                    "error": "get_result JS variable not found; page shape may have changed"}
         slots = normalize_slots(data)
         if args.get("date"):
             slots = [s for s in slots if s["date"] == args["date"]]
@@ -711,7 +712,8 @@ class CityHeavenClient:
     def find_available_casts(self, args):
         max_checks = max(1, min(int(args.get("max_checks") or 10), 10))
         search_args = {k: v for k, v in args.items()
-                       if k not in ("date", "time_from", "time_to", "max_checks")}
+                       if k not in ("date", "time_from", "time_to", "max_checks",
+                                    "only_available")}
         found = self.search_casts(search_args)
         candidates = found["casts"][:max_checks]
         results = []
@@ -723,19 +725,27 @@ class CityHeavenClient:
                 if isinstance(e, BlockedError):
                     break
                 continue
-            open_slots = av["open_slots"]
+            open_slots = av.get("open_slots") or []
             if args.get("time_from"):
                 open_slots = [s for s in open_slots if s["time"] >= args["time_from"]]
             if args.get("time_to"):
                 open_slots = [s for s in open_slots if s["time"] <= args["time_to"]]
             results.append({**c, "open_slots": open_slots,
-                            "slots_normalized": len(av["slots"])})
+                            "slots_normalized": len(av.get("slots") or []),
+                            **({"availability_error": av["error"]} if av.get("error") else {})})
         results.sort(key=lambda r: (0 if r.get("open_slots") else 1, r.get("site_order", 999)))
+        available = [r for r in results if r.get("open_slots")]
+        only_available = bool(args.get("only_available"))
         return {"route": found["route"], "filters_applied": found.get("filters_applied"),
-                "candidates_checked": len(candidates), "max_checks": max_checks,
-                "date": args.get("date"), "results": results,
+                "candidates_checked": len(results), "max_checks": max_checks,
+                "available_count": len(available),
+                "only_available": only_available,
+                "date": args.get("date"),
+                "results": available if only_available else results,
                 "note": "availability checked only for top candidates after search/filter; "
-                        "empty open_slots with slots_normalized=0 means get_result shape was not normalized"}
+                        "slots_normalized=0 means the date is not visible on the calendar yet "
+                        "(unknown, not fully booked); slots_normalized>0 with no open_slots "
+                        "means no net-reservable slots in the requested window"}
 
 
 _AREA_PROPS = {"area": {"type": "string", "description": "Area name; only 吉原/yoshiwara built in"},
@@ -793,7 +803,9 @@ TOOLS = [
                              "site_sort": _SITE_SORT_PROP,
                              "max_pages": {"type": "integer"}, "date": {"type": "string"},
                              "time_from": {"type": "string", "description": "HH:MM"},
-                             "time_to": {"type": "string"}, "max_checks": {"type": "integer"}})},
+                             "time_to": {"type": "string"}, "max_checks": {"type": "integer"},
+                             "only_available": {"type": "boolean",
+                                                "description": "return only casts with open slots on date/time window"}})},
 ]
 
 
