@@ -144,3 +144,25 @@ class RealCalendarShapeTests(unittest.TestCase):
         self.assertEqual([(s["time"], s["status"]) for s in slots],
                          [("08:00", "unavailable"), ("13:00", "sold_out"),
                           ("16:00", "phone_only")])
+class GirlListTests(unittest.TestCase):
+    """Area girl-list (女の子検索) shape verified live 2026-12-20."""
+
+    def test_extract_girl_list_card(self):
+        page = parse_page(fixture("girl-list.html"),
+                          "https://www.cityheaven.net/tokyo/A1311/A131101/girl-list/typ503/")
+        casts = extract_casts(page)
+        self.assertEqual(casts[0]["cup"], "B")
+        self.assertEqual(casts[0]["height_cm"], 146)
+        self.assertEqual(casts[0]["shop_name"], "サンプル店")
+        self.assertEqual(casts[1]["shop"], "other-shop")
+
+    def test_search_casts_keyword_maps_to_typ503(self):
+        fetch = FakeFetch({"girl-list/typ503": fixture("girl-list.html")})
+        client = CityHeavenClient(fetch=fetch)
+        out = call_tool(client, "search_casts",
+                        {"area": "吉原", "keyword": "ロリ", "preset": "young_only",
+                         "age_max": 23, "height_max": 155, "sort": "reviews_desc"})
+        self.assertIn("girl-list/typ503/", fetch.urls[0])
+        self.assertEqual(out["filters_applied"]["girl_list_typ"], "typ503")
+        self.assertEqual([c["name"] for c in out["casts"]], ["サンプルA", "サンプルB"])
+        self.assertEqual(out["pages_fetched"], 1)

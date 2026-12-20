@@ -17,7 +17,7 @@ client)? See the [Muse setup guide](docs/claude-setup.md).
 - `parse_girl_url` — cast URL to IDs, shop URL, and reservation-calendar URL (no network)
 - `search_shops` — search shops on an area listing page, post-filtered by keyword / genre / price
 - `get_shop` — shop page summary (price/course candidates, cast link count, etc.)
-- `search_casts` — search casts via a shop girllist, or an area page plus up to 5 shop girllists
+- `search_casts` — search casts across all shops in an area via girl-list (女の子検索; keyword ロリ maps to server-side typ503, `max_pages` 1–5), or one shop via `shop_url`
 - `list_shop_casts` — cast list for one shop (`attend_only` uses the attendance page)
 - `get_cast` — cast page summary (age / measurements / schedule text / review count)
 - `get_availability` — open slots from the reservation calendar's `get_result` (raw JSON included)

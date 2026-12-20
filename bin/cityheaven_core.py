@@ -2,7 +2,7 @@
 """CityHeaven read-only core.
 
 Unofficial wrapper around public pages. No login, no cookies, no reservation.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.1-20261220
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.2-20261220
 """
 import html as html_mod
 import json
@@ -14,7 +14,7 @@ import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.1-20261220"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.2-20261220"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP; no-login)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only built-in area mapping: Yoshiwara = tokyo/A1311/A131101.
@@ -204,7 +204,7 @@ def _first_int(pattern, text):
 
 def extract_profile_fields(text):
     age = _first_int(r"[（(](\d{2})[）)]", text) or _first_int(r"(\d{2})\s*歳", text)
-    size = re.search(r"T\s*(\d{3})\D{0,4}B\s*(\d{2,3})\s*[（(]([A-Z])[）)]\D{0,4}W\s*(\d{2,3})\D{0,4}H\s*(\d{2,3})", text)
+    size = re.search(r"T\s*(\d{3})\D{0,4}B?\s*(\d{2,3})\s*[（(]([A-Z])[）)]\D{0,4}W?\s*(\d{2,3})\D{0,4}H?\s*(\d{2,3})", text)
     prices = [int(x.replace(",", "")) for x in re.findall(r"([\d,]{4,})\s*円", text)]
     sched = re.search(r"(\d{1,2}:\d{2})\s*[~〜～\-－]\s*(\d{1,2}:\d{2})", text)
     return {
@@ -242,6 +242,9 @@ def extract_casts(page):
         info = parse_girl_url(e["href"])
         entry = {"name": _clean_name(e["anchor_text"], e["context"]), **info,
                  **extract_profile_fields(e["context"]), "context": e["context"]}
+        # girl-list cards carry the shop name: "基本料金： --- {shop} ソープ/吉原"
+        sm = re.search(r"基本料金：\s*\S+\s+(.+?)\s+\S+/\S+\s*(?:ネット予約|$)", e["context"])
+        entry["shop_name"] = sm.group(1).strip() if sm else None
         prev = seen.get(info["girl_id"])
         if prev is None:
             seen[info["girl_id"]] = len(out)
@@ -405,6 +408,50 @@ def normalize_slots(data):
     return slots
 
 
+# ---------- area girl search (girl-list) ----------
+# Verified live 2026-12-20: /{pref}/{area1}/{area2}/girl-list/ lists casts across
+# all shops in the area, 100 per page, page N at girl-list/{N}/. A single typ
+# segment narrows server-side (combining typ segments returns nothing):
+#   typ503 ロリ系, typ501 カワイイ系, typ502 キレイ系, typ09 小柄, typ07 スレンダー,
+#   typ06 巨乳, typ101 18-19歳, typ102 20-24歳, typ103 25-29歳,
+#   typ201 <=149cm, typ202 150-154cm, typ203 155-159cm, typ301-309 cup A-I+.
+KEYWORD_TYP = {"ロリ": "typ503", "カワイイ": "typ501", "可愛い": "typ501",
+               "キレイ": "typ502", "綺麗": "typ502", "小柄": "typ09",
+               "スレンダー": "typ07", "巨乳": "typ06"}
+
+
+def _girl_list_typ(args):
+    """Pick at most one server-side typ segment; rest is post-filtered."""
+    kw = args.get("keyword") or ""
+    for word, typ in KEYWORD_TYP.items():
+        if word in kw:
+            return typ, word
+    amin, amax = args.get("age_min"), args.get("age_max")
+    if amax is not None and amax <= 19:
+        return "typ101", None
+    if amin is not None and amin >= 20 and amax is not None and amax <= 24:
+        return "typ102", None
+    if amin is not None and amin >= 25 and amax is not None and amax <= 29:
+        return "typ103", None
+    hmin, hmax = args.get("height_min"), args.get("height_max")
+    if hmax is not None and hmax <= 149:
+        return "typ201", None
+    if hmin is not None and hmin >= 150 and hmax is not None and hmax <= 154:
+        return "typ202", None
+    if args.get("cup") and len(args["cup"]) == 1 and "A" <= args["cup"] <= "I":
+        return f"typ30{ord(args['cup']) - 64}", None
+    return None, None
+
+
+def girl_list_url(pref, a1, a2, typ=None, page=1):
+    url = f"https://www.cityheaven.net/{pref}/{a1}/{a2}/girl-list/"
+    if typ:
+        url += typ + "/"
+    if page and page > 1:
+        url += f"{page}/"
+    return url
+
+
 # ---------- client / tools ----------
 
 class CityHeavenClient:
@@ -465,7 +512,7 @@ class CityHeavenClient:
         return {"source_url": url, "route": "area listing page shop links (post-filtered)",
                 "count": len(shops), "shops": _limit(shops, args),
                 "note": "site_order is the site's order (paid placement may distort it); "
-                        "boosted is only set when paid-boost text is detectable"}
+                        "boosted is only set when 姫デコ/ブースト text is detectable"}
 
     def list_shop_casts(self, args):
         info = parse_shop_url(args["url"])
@@ -482,26 +529,34 @@ class CityHeavenClient:
             result["route"] = "shop girllist page"
             return result
         pref, a1, a2 = resolve_area(args)
-        url = area_url(pref, a1, a2)
-        page = self._page(url)
-        casts = extract_casts(page)
-        route = "area listing page cast links"
-        max_shops = max(0, min(int(args.get("max_shops") or 3), 5))
-        if len(casts) < 5 and max_shops:
-            shops = [s for s in extract_shops(page)
-                     if (s["pref"], s["area1"], s["area2"]) == (pref, a1, a2)][:max_shops]
-            for s in shops:
-                casts += extract_casts(self._page(s["girllist_url"]))
-            route = f"area page + girllist of first {len(shops)} shops (max_shops={max_shops})"
-        # dedupe, keep first site order
-        dedup, seen = [], set()
-        for c in casts:
-            if c["girl_id"] not in seen:
-                seen.add(c["girl_id"]); c["site_order"] = len(dedup) + 1; dedup.append(c)
-        casts, applied = apply_cast_filters(dedup, args)
+        typ, consumed_kw = _girl_list_typ(args)
+        max_pages = max(1, min(int(args.get("max_pages") or 3), 5))
+        casts, seen, pages_fetched = [], set(), 0
+        for page_no in range(1, max_pages + 1):
+            url = girl_list_url(pref, a1, a2, typ, page_no)
+            page_casts = extract_casts(self._page(url))
+            pages_fetched += 1
+            new = 0
+            for c in page_casts:
+                if c["girl_id"] not in seen and (c["pref"], c["area1"], c["area2"]) == (pref, a1, a2):
+                    seen.add(c["girl_id"]); c["site_order"] = len(casts) + 1
+                    casts.append(c); new += 1
+            if new == 0 or len(page_casts) < 50:
+                break
+        filter_args = dict(args)
+        if consumed_kw and filter_args.get("keyword") in (consumed_kw, consumed_kw + "系"):
+            filter_args.pop("keyword", None)  # already applied server-side via typ
+        casts, applied = apply_cast_filters(casts, filter_args)
+        if typ:
+            applied["girl_list_typ"] = typ
         casts = sort_entries(casts, args.get("sort"))
-        return {"source_url": url, "route": route, "filters_applied": applied,
-                "count": len(casts), "casts": _limit(casts, args)}
+        return {"source_url": girl_list_url(pref, a1, a2, typ),
+                "route": f"area girl-list (女の子検索) across all shops, "
+                         f"{pages_fetched} page(s) fetched (max_pages={max_pages})",
+                "filters_applied": applied, "pages_fetched": pages_fetched,
+                "count": len(casts), "casts": _limit(casts, args),
+                "note": "count covers fetched pages only; raise max_pages (<=5) for more. "
+                        "site order may be distorted by paid boost placement"}
 
     def get_availability(self, args):
         info = parse_girl_url(args["url"])
@@ -548,7 +603,7 @@ class CityHeavenClient:
                         "empty open_slots with slots_normalized=0 means get_result shape was not normalized"}
 
 
-_AREA_PROPS = {"area": {"type": "string", "description": "Area name; only yoshiwara built in"},
+_AREA_PROPS = {"area": {"type": "string", "description": "Area name; only 吉原/yoshiwara built in"},
                "pref": {"type": "string"}, "area1": {"type": "string"}, "area2": {"type": "string"},
                "area_url": {"type": "string"}}
 _CAST_FILTER_PROPS = {"preset": {"type": "string", "enum": ["young_only"],
@@ -574,9 +629,12 @@ TOOLS = [
                              "sort": _CAST_FILTER_PROPS["sort"], "limit": {"type": "integer"}})},
     {"name": "get_shop", "description": "Shop page summary: title, prices/courses found, cast link count.",
      "inputSchema": _schema({"url": {"type": "string"}}, ["url"])},
-    {"name": "search_casts", "description": "Search casts via shop girllist or area page (+ up to max_shops shop girllists).",
+    {"name": "search_casts",
+     "description": "Search casts across all shops in an area via girl-list (女の子検索), "
+                    "or one shop via shop_url. Keyword ロリ maps to server-side typ503.",
      "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
-                             "max_shops": {"type": "integer", "description": "0-5, default 3"}})},
+                             "max_pages": {"type": "integer",
+                                           "description": "girl-list pages to fetch, 1-5, default 3 (100 casts/page)"}})},
     {"name": "list_shop_casts", "description": "List casts of one shop (girllist, or attend with attend_only).",
      "inputSchema": _schema({**_CAST_FILTER_PROPS, "url": {"type": "string"},
                              "attend_only": {"type": "boolean"}}, ["url"])},
@@ -587,7 +645,7 @@ TOOLS = [
     {"name": "find_available_casts",
      "description": "Composite: search/filter casts first, then availability-check top max_checks (<=10).",
      "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
-                             "max_shops": {"type": "integer"}, "date": {"type": "string"},
+                             "max_pages": {"type": "integer"}, "date": {"type": "string"},
                              "time_from": {"type": "string", "description": "HH:MM"},
                              "time_to": {"type": "string"}, "max_checks": {"type": "integer"}})},
 ]
