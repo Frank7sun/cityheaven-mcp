@@ -5,7 +5,7 @@ Unofficial wrapper. Read-only; no reservation or other account actions.
 Optional login (env CITYHEAVEN_EMAIL / CITYHEAVEN_PASSWORD) is used only
 for members-only girl-list sorts; session cookies stay in memory and
 credentials are never logged or returned.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.7-20261220
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.8-20261221
 """
 import datetime
 import html as html_mod
@@ -19,7 +19,7 @@ import urllib.request
 import http.cookiejar
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.7-20261220"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.8-20261221"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only area mapping grounded in a user-supplied URL: 吉原 = tokyo/A1311/A131101.
@@ -529,6 +529,23 @@ KEYWORD_TYP = {"ロリ": "typ503", "カワイイ": "typ501", "可愛い": "typ50
                "キレイ": "typ502", "綺麗": "typ502", "小柄": "typ09",
                "スレンダー": "typ07", "巨乳": "typ06"}
 
+# Business-type (genre) segments, verified live 2026-12-21 from area-page
+# shop-list links (biz6=デリヘル etc). In girl-list URLs the biz segment
+# comes BEFORE typ: girl-list/biz6/typ503/ works, typ503/biz6/ returns 0.
+GENRE_BIZ = {"デリヘル": "biz6", "ソープ": "biz4", "ホテヘル": "biz5",
+             "ヘルス": "biz1", "エステ": "biz7"}
+
+
+def _genre_biz(args):
+    genre = args.get("genre")
+    if not genre:
+        return None
+    if genre in GENRE_BIZ:
+        return GENRE_BIZ[genre]
+    if re.fullmatch(r"biz\d+", genre):
+        return genre
+    raise ValueError(f"unknown genre: {genre}; choose from {sorted(GENRE_BIZ)} or bizN")
+
 
 def _girl_list_typ(args):
     """Pick at most one server-side typ segment; rest is post-filtered."""
@@ -582,8 +599,10 @@ def _site_sort_segment(args):
     return SITE_SORT_SEGMENTS[site_sort]
 
 
-def girl_list_url(pref, a1, a2, typ=None, page=1, sort_segment=None):
+def girl_list_url(pref, a1, a2, typ=None, page=1, sort_segment=None, biz=None):
     url = f"https://www.cityheaven.net/{pref}/{a1}/{a2}/girl-list/"
+    if biz:
+        url += biz + "/"
     if typ:
         url += typ + "/"
     if sort_segment:
@@ -690,6 +709,7 @@ class CityHeavenClient:
             return result
         pref, a1, a2 = resolve_area(args)
         typ, consumed_kw = _girl_list_typ(args)
+        biz = _genre_biz(args)
         sort_segment = _site_sort_segment(args)
         if args.get("site_sort") in MEMBERS_ONLY_SITE_SORTS:
             ensure = getattr(self.fetch, "ensure_login", None)
@@ -702,7 +722,7 @@ class CityHeavenClient:
         max_pages = max(1, min(int(args.get("max_pages") or 3), 5))
         casts, seen, pages_fetched = [], set(), 0
         for page_no in range(1, max_pages + 1):
-            url = girl_list_url(pref, a1, a2, typ, page_no, sort_segment)
+            url = girl_list_url(pref, a1, a2, typ, page_no, sort_segment, biz)
             page_casts = extract_casts(self._page(url))
             pages_fetched += 1
             new = 0
@@ -718,10 +738,13 @@ class CityHeavenClient:
         casts, applied = apply_cast_filters(casts, filter_args)
         if typ:
             applied["girl_list_typ"] = typ
+        if biz:
+            applied["genre"] = args.get("genre")
+            applied["girl_list_biz"] = biz
         if args.get("site_sort"):
             applied["site_sort"] = args["site_sort"]
         casts = sort_entries(casts, args.get("sort"))
-        return {"source_url": girl_list_url(pref, a1, a2, typ, sort_segment=sort_segment),
+        return {"source_url": girl_list_url(pref, a1, a2, typ, sort_segment=sort_segment, biz=biz),
                 "route": f"area girl-list (女の子検索) across all shops, "
                          f"{pages_fetched} page(s) fetched (max_pages={max_pages})",
                 "filters_applied": applied, "pages_fetched": pages_fetched,
@@ -937,6 +960,8 @@ TOOLS = [
      "description": "Search casts across all shops in an area via girl-list (女の子検索), "
                     "or one shop via shop_url. Keyword ロリ maps to server-side typ503.",
      "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
+                             "genre": {"type": "string",
+                                       "description": "business type: デリヘル/ソープ/ホテヘル/ヘルス/エステ or bizN"},
                              "site_sort": _SITE_SORT_PROP,
                              "max_pages": {"type": "integer",
                                            "description": "girl-list pages to fetch, 1-5, default 3 (100 casts/page)"}})},
@@ -950,6 +975,8 @@ TOOLS = [
     {"name": "find_available_casts",
      "description": "Composite: search/filter casts first, then availability-check top max_checks (<=10).",
      "inputSchema": _schema({**_AREA_PROPS, **_CAST_FILTER_PROPS, "shop_url": {"type": "string"},
+                             "genre": {"type": "string",
+                                       "description": "business type: デリヘル/ソープ/ホテヘル/ヘルス/エステ or bizN"},
                              "site_sort": _SITE_SORT_PROP,
                              "max_pages": {"type": "integer"}, "date": {"type": "string"},
                              "time_from": {"type": "string", "description": "HH:MM"},

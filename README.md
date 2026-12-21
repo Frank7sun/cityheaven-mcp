@@ -26,7 +26,10 @@ client)? See the [Muse setup guide](docs/claude-setup.md).
 
 Only the Yoshiwara area (tokyo/A1311/A131101) is built in. For other areas,
 pass `pref` / `area1` / `area2` codes or an `area_url`.
-`list_areas` / `list_genres` are not implemented.
+`list_areas` / `list_genres` are not implemented. `search_casts` and
+`find_available_casts` accept `genre` (business type: デリヘル / ソープ /
+ホテヘル / ヘルス / エステ, or a raw `bizN` code) to narrow the girl-list
+server-side, combinable with keyword tags such as ロリ (typ503).
 
 `preset: "young_only"` excludes mature-category keywords and defaults
 `age_max` to 29 (configurable; what was applied is reported in

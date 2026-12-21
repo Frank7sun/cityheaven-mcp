@@ -334,3 +334,16 @@ class LoginTests(unittest.TestCase):
         self.assertEqual(fetch.login_prefs, ["tokyo"])
         self.assertIn("girl-list/mygirl01/", fetch.urls[0])
         self.assertEqual(out["filters_applied"]["site_sort"], "mygirl")
+
+
+class GenreTests(unittest.TestCase):
+    def test_genre_biz_segment_before_typ(self):
+        fetch = FakeFetch({"girl-list/biz6/typ503": fixture("girl-list.html")})
+        client = CityHeavenClient(fetch=fetch)
+        out = call_tool(client, "search_casts",
+                        {"pref": "tokyo", "area1": "A1312", "area2": "A131201",
+                         "genre": "デリヘル", "keyword": "ロリ",
+                         "preset": "young_only", "age_max": 23,
+                         "height_max": 155, "sort": "reviews_desc"})
+        self.assertIn("girl-list/biz6/typ503/", fetch.urls[0])
+        self.assertEqual(out["filters_applied"]["girl_list_biz"], "biz6")
