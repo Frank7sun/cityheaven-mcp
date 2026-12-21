@@ -5,8 +5,9 @@ Unofficial wrapper. Read-only; no reservation or other account actions.
 Optional login (env CITYHEAVEN_EMAIL / CITYHEAVEN_PASSWORD) is used only
 for members-only girl-list sorts; session cookies stay in memory and
 credentials are never logged or returned.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.6-20261220
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.7-20261220
 """
+import datetime
 import html as html_mod
 import json
 import os
@@ -18,7 +19,7 @@ import urllib.request
 import http.cookiejar
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.6-20261220"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.7-20261220"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only area mapping grounded in a user-supplied URL: 吉原 = tokyo/A1311/A131101.
@@ -168,6 +169,22 @@ class HttpFetcher:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
                                                     "Accept-Language": "ja"})
         return self._open(req, url)
+
+    def post_json(self, url, payload, referer=None):
+        """POST JSON with the same cookie jar / throttle; return parsed JSON."""
+        _check_url(url)
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(), method="POST",
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "ja",
+                     "Content-Type": "application/json",
+                     "Accept": "application/json, text/javascript, */*; q=0.01",
+                     "X-Requested-With": "XMLHttpRequest",
+                     **({"Referer": referer} if referer else {})})
+        text = self._open(req, url)
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise FetchError(f"non-JSON response from {url}") from None
 
 
 # ---------- URL parsing / building ----------
@@ -578,6 +595,25 @@ def girl_list_url(pref, a1, a2, typ=None, page=1, sort_segment=None):
 
 # ---------- client / tools ----------
 
+
+def _calendar_vars(html_text):
+    """Vars the calendar page embeds (verified live 2026-12-21).
+
+    net_reservation_display_days is shop-dependent (e.g. 26 for
+    アイドル研究生, 14 for DOLCE): the initial get_result covers only
+    week 1 (7 days); later weeks load via POST /calendar/changeWeek
+    {shop_id, week_no, girl_id} (calendar.js loadWeekData).
+    """
+    out = {}
+    for name in ("base_date", "get_start_date", "get_shop_id", "get_girl_id",
+                 "net_reservation_display_days", "advance_reservation_days",
+                 "get_week_no"):
+        m = re.search(rf'{name}\s*=\s*"([^"]*)"', html_text)
+        if m:
+            out[name] = m.group(1)
+    return out
+
+
 class CityHeavenClient:
     def __init__(self, fetch=None):
         self.fetch = fetch or HttpFetcher(
@@ -701,13 +737,123 @@ class CityHeavenClient:
             return {**info, "slots": [], "open_slots": [],
                     "error": "get_result JS variable not found; page shape may have changed"}
         slots = normalize_slots(data)
-        if args.get("date"):
-            slots = [s for s in slots if s["date"] == args["date"]]
+        cvars = _calendar_vars(html_text)
+        weeks_fetched = [1]
+        week_error = None
+        daily = None
+        # Initial get_result is week 1 only. If a requested date lies in a
+        # later week within the shop's display window, load that week via
+        # the same changeWeek POST the page's week selector uses.
+        target = args.get("date")
+        if target and slots and target > max(s["date"] for s in slots):
+            week_slots = self._calendar_week(info, cvars, target)
+            if week_slots is not None and week_slots[1] is not None:
+                weeks_fetched.append(week_slots[0])
+                slots = sorted(slots + week_slots[1],
+                               key=lambda s: (s["date"], s["time"]))
+                daily = week_slots[3]
+            elif week_slots is not None:
+                week_error = week_slots[2]
+        if target:
+            slots = [s for s in slots if s["date"] == target]
         raw = json.dumps(data, ensure_ascii=False)
         return {**info, "slots": slots,
                 "open_slots": [s for s in slots if s["status"] in ("net_reservable", "limited")],
+                "calendar_vars": cvars, "weeks_fetched": weeks_fetched,
+                **({"week_error": week_error} if week_error else {}),
+                **({"daily": daily} if daily else {}),
                 "raw_top_level_keys": list(data.keys())[:30] if isinstance(data, dict) else type(data).__name__,
                 "raw_get_result": raw if len(raw) <= 20000 else raw[:20000] + "...(truncated)"}
+
+    def _calendar_week(self, info, cvars, target):
+        """Fetch one later calendar week; return (week_no, slots) or None."""
+        post = getattr(self.fetch, "post_json", None)
+        base = cvars.get("base_date") or cvars.get("get_start_date")
+        shop_id = cvars.get("get_shop_id")
+        if post is None or not base or not shop_id:
+            return None
+        try:
+            base_d = datetime.date.fromisoformat(base)
+            target_d = datetime.date.fromisoformat(target)
+            display_days = int(cvars.get("net_reservation_display_days") or 7)
+        except ValueError:
+            return None
+        offset = (target_d - base_d).days
+        if offset < 7 or offset >= display_days:
+            return None
+        week_no = offset // 7 + 1
+        # changeWeek appears to need the member session (anonymous POSTs
+        # returned a dummy error live 2026-12-21); log in if we can.
+        ensure = getattr(self.fetch, "ensure_login", None)
+        if ensure is not None and getattr(self.fetch, "has_credentials", False):
+            try:
+                ensure(info["pref"])
+            except AuthError:
+                pass  # fall through; anonymous attempt may still work
+        try:
+            ret = post("https://yoyaku.cityheaven.net/calendar/changeWeek",
+                       {"shop_id": shop_id, "week_no": str(week_no),
+                        "girl_id": info["girl_id"]},
+                       referer=info["calendar_url"])
+        except (BlockedError, FetchError):
+            raise
+        if not isinstance(ret, dict) or not ret.get("commu_acp_status"):
+            # Weekly detail beyond week 1 errors server-side for some shops
+            # (verified アイドル研究生 2026-12-21: changeWeek week 2 ->
+            # dummy error, /2/ page -> error page), while the monthly
+            # price calendar still marks the day bookable. Fall back to
+            # that day-level signal.
+            daily = self._monthly_daily_price(info, target)
+            if daily is not None:
+                return week_no, [], None, daily
+            msg = ""
+            if isinstance(ret, dict):
+                msgs = ret.get("messages") or {}
+                msg = "; ".join(str(v) for v in msgs.values()) if isinstance(msgs, dict) else ""
+            return week_no, None, f"changeWeek week {week_no}: {msg or 'no commu_acp_status'}", None
+        return week_no, normalize_slots(ret), None, None
+
+    def _monthly_daily_price(self, info, target):
+        """Day-level bookability from monthly price calendar API.
+
+        POST /castmonthlypricecalendar/dailymincastprices
+        {girl_id, media_type: "HEAVEN", check_availability_year/month}
+        -> min_daily_cast_price {YYYYMMDD: price | CANT_RESERVE |
+        OUT_OF_PERIOD}. Numeric price = bookable that day (verified
+        live 2026-12-21; page const media_type is NO_LOGIN_SESSION but
+        the API rejects it, HEAVEN works).
+        Returns {"date", "min_price_yen", "bookable"} or None.
+        """
+        post = getattr(self.fetch, "post_json", None)
+        if post is None:
+            return None
+        try:
+            d = datetime.date.fromisoformat(target)
+        except ValueError:
+            return None
+        page = (f"https://yoyaku.cityheaven.net/castmonthlypricecalendar/"
+                f"{info['pref']}/{info['area1']}/{info['area2']}/"
+                f"{info['shop']}/{info['girl_id']}/")
+        try:
+            self.fetch(page)  # establish calendar session cookies
+            ret = post("https://yoyaku.cityheaven.net/castmonthlypricecalendar/dailymincastprices",
+                       {"girl_id": info["girl_id"], "media_type": "HEAVEN",
+                        "check_availability_year": d.year,
+                        "check_availability_month": d.month},
+                       referer=page)
+        except (BlockedError, FetchError):
+            raise
+        if not isinstance(ret, dict) or ret.get("status") != "OK":
+            return None
+        value = (ret.get("min_daily_cast_price") or {}).get(
+            d.strftime("%Y%m%d"))
+        if value is None:
+            return None
+        if isinstance(value, (int, float)) or str(value).isdigit():
+            return {"date": target, "min_price_yen": int(value),
+                    "bookable": True}
+        return {"date": target, "min_price_yen": None,
+                "bookable": False, "monthly_status": str(value)}
 
     def find_available_casts(self, args):
         max_checks = max(1, min(int(args.get("max_checks") or 10), 10))
@@ -730,11 +876,15 @@ class CityHeavenClient:
                 open_slots = [s for s in open_slots if s["time"] >= args["time_from"]]
             if args.get("time_to"):
                 open_slots = [s for s in open_slots if s["time"] <= args["time_to"]]
+            daily = av.get("daily") or {}
             results.append({**c, "open_slots": open_slots,
                             "slots_normalized": len(av.get("slots") or []),
+                            **({"daily": daily} if daily else {}),
                             **({"availability_error": av["error"]} if av.get("error") else {})})
-        results.sort(key=lambda r: (0 if r.get("open_slots") else 1, r.get("site_order", 999)))
-        available = [r for r in results if r.get("open_slots")]
+        def _bookable(r):
+            return bool(r.get("open_slots")) or bool((r.get("daily") or {}).get("bookable"))
+        results.sort(key=lambda r: (0 if _bookable(r) else 1, r.get("site_order", 999)))
+        available = [r for r in results if _bookable(r)]
         only_available = bool(args.get("only_available"))
         return {"route": found["route"], "filters_applied": found.get("filters_applied"),
                 "candidates_checked": len(results), "max_checks": max_checks,

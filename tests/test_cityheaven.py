@@ -111,6 +111,57 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(out["open_slots"], [])
         self.assertIn("error", out)
 
+    def test_availability_fetches_later_week(self):
+        # Week 1 get_result ends 2026-12-27; Dec 28 lives in week 2,
+        # loaded via POST /calendar/changeWeek (shop display_days=26).
+        week1 = {"commu_acp_status": [{"2026-12-27": [
+            {"date": "2026-12-27", "time": "0800", "acp_status_mark": "TEL"}]}]}
+        html = ("<script>var base_date = \"2026-12-21\";"
+                "var get_shop_id = \"1234567890\";"
+                "var net_reservation_display_days = \"26\";"
+                "var get_result = '" + json.dumps(week1) + "';</script>")
+
+        class WeekFetch(FakeFetch):
+            def post_json(self, url, payload, referer=None):
+                self.posted = (url, payload)
+                return {"commu_acp_status": [{"2026-12-28": [
+                    {"date": "2026-12-28", "time": "1400",
+                     "acp_status_mark": "\u25ce"},
+                    {"date": "2026-12-28", "time": "1500",
+                     "acp_status_mark": "\u5f85"}]}]}
+
+        fetch = WeekFetch({"calendar": html})
+        client = CityHeavenClient(fetch=fetch)
+        out = call_tool(client, "get_availability",
+                        {"url": GIRL, "date": "2026-12-28"})
+        self.assertEqual(out["weeks_fetched"], [1, 2])
+        self.assertEqual([s["time"] for s in out["open_slots"]], ["14:00"])
+        self.assertEqual(fetch.posted[1]["week_no"], "2")
+
+    def test_availability_monthly_fallback(self):
+        week1 = {"commu_acp_status": [{"2026-12-27": [
+            {"date": "2026-12-27", "time": "0800", "acp_status_mark": "TEL"}]}]}
+        html = ("<script>var base_date = \"2026-12-21\";"
+                "var get_shop_id = \"1234567890\";"
+                "var net_reservation_display_days = \"26\";"
+                "var get_result = '" + json.dumps(week1) + "';</script>")
+
+        class MonthlyFetch(FakeFetch):
+            def post_json(self, url, payload, referer=None):
+                if "changeWeek" in url:
+                    return {"messages": {"dummy": "error"}, "status": 1}
+                return {"status": "OK",
+                        "min_daily_cast_price": {"20261228": 27000}}
+
+        fetch = MonthlyFetch({"calendar": html,
+                              "castmonthlypricecalendar": "<html></html>"})
+        client = CityHeavenClient(fetch=fetch)
+        out = call_tool(client, "get_availability",
+                        {"url": GIRL, "date": "2026-12-28"})
+        self.assertEqual(out["daily"], {"date": "2026-12-28",
+                                        "min_price_yen": 27000,
+                                        "bookable": True})
+
 
 class McpSmokeTests(unittest.TestCase):
     def test_protocol(self):

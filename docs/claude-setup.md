@@ -216,8 +216,14 @@ Run these in order, through Muse or the CLI (`bin/cityheaven_cli.py
    | `sold_out` | full / waiting list |
    | `unavailable` | not attending / hidden |
 
-   The calendar typically shows about 7 days from today, so a date
-   further out simply will not appear yet. The raw calendar JSON is
+   The initial calendar payload is week 1 (7 days) only, but how far
+   ahead a shop publishes is shop-dependent
+   (`net_reservation_display_days` in the page, e.g. 14 or 26). When
+   you pass a later `date` inside that window, the server loads that
+   week via the site's `changeWeek` endpoint; if weekly detail errors
+   (observed for some shops), it falls back to the monthly price
+   calendar and reports day-level `daily.bookable` /
+   `daily.min_price_yen` instead of slot times. The raw calendar JSON is
    included in the result for diagnosis.
 
 ## 6. Tool reference

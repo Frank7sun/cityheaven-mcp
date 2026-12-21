@@ -21,7 +21,7 @@ client)? See the [Muse setup guide](docs/claude-setup.md).
 - `search_casts` — search casts across all shops in an area via girl-list, or one shop via `shop_url`
 - `list_shop_casts` — cast list for one shop (`attend_only` uses the attendance page)
 - `get_cast` — cast page summary (age / measurements / schedule text / review count)
-- `get_availability` — open slots from the reservation calendar's `get_result` (raw JSON included)
+- `get_availability` — open slots from the reservation calendar's `get_result` (raw JSON included). The initial calendar is week 1 only; how far ahead a shop publishes is shop-dependent (`net_reservation_display_days`), so a requested later date loads that week via the site's `changeWeek` endpoint, falling back to the monthly price calendar's day-level bookability (`daily.bookable` / `daily.min_price_yen`) when weekly detail errors
 - `find_available_casts` (set `only_available: true` to return only casts with open slots) — search/filter first, then check availability for at most the top 10 candidates
 
 Only the Yoshiwara area (tokyo/A1311/A131101) is built in. For other areas,
