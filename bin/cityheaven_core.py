@@ -5,9 +5,13 @@ Unofficial wrapper. Read-only; no reservation or other account actions.
 Optional login (env CITYHEAVEN_EMAIL / CITYHEAVEN_PASSWORD) is used only
 for members-only girl-list sorts; session cookies stay in memory and
 credentials are never logged or returned.
-Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.8-20261221
+Successful tool results are also persisted to an on-disk result cache
+(env CITYHEAVEN_CACHE_DIR, default ~/.cache/cityheaven-mcp) so a UI can
+browse past searches without refetching; see list_cache / get_cache.
+Stdlib only. Build tag: CITYHEAVEN_MCP_BUILD=v2.9-20261223
 """
 import datetime
+import hashlib
 import html as html_mod
 import json
 import os
@@ -19,7 +23,7 @@ import urllib.request
 import http.cookiejar
 from html.parser import HTMLParser
 
-BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.8-20261221"
+BUILD_TAG = "CITYHEAVEN_MCP_BUILD=v2.9-20261223"
 USER_AGENT = "cityheaven-mcp/2.0 (personal read-only MCP)"
 ALLOWED_HOSTS = {"www.cityheaven.net", "cityheaven.net", "yoyaku.cityheaven.net"}
 # Only area mapping grounded in a user-supplied URL: 吉原 = tokyo/A1311/A131101.
@@ -39,6 +43,136 @@ class FetchError(RuntimeError):
 
 class AuthError(RuntimeError):
     """Login unavailable or failed. Messages never contain credentials."""
+
+
+# ---------- On-disk result cache (browse past results without refetch) ----------
+
+CACHEABLE_TOOLS = {"search_casts", "list_shop_casts", "search_shops", "get_shop",
+                   "get_cast", "get_availability", "find_available_casts"}
+_CACHE_ID_RE = re.compile(r"^[a-z_]+-[0-9a-f]{16}$")
+
+
+def _cache_title_summary(tool, args, result):
+    label = [tool]
+    for key in ("area", "genre", "keyword", "date"):
+        if args.get(key):
+            label.append(str(args[key]))
+    url = args.get("url") or args.get("shop_url") or ""
+    if url:
+        label.append(urllib.parse.urlparse(url).path.rstrip("/").rsplit("/", 1)[-1])
+    name = result.get("name") if isinstance(result, dict) else None
+    title = " ".join(label)
+    if name:
+        title = f"{name} ({title})"
+    bits = []
+    if isinstance(result, dict):
+        for key in ("count", "available_count", "candidates_checked",
+                    "pages_fetched"):
+            if result.get(key) is not None:
+                bits.append(f"{key}={result[key]}")
+        for key in ("open_slots", "slots"):
+            if isinstance(result.get(key), list):
+                bits.append(f"{key}={len(result[key])}")
+        if result.get("filters_applied"):
+            bits.append("filters=" + json.dumps(
+                result["filters_applied"], ensure_ascii=False)[:200])
+    return title[:200], "; ".join(bits)[:300]
+
+
+class ResultCache:
+    """Persist successful tool results as JSON files, one per tool+args.
+
+    Directory: env CITYHEAVEN_CACHE_DIR, else $XDG_CACHE_HOME/cityheaven-mcp
+    or ~/.cache/cityheaven-mcp. Pass cache_dir="" to disable. Entries are
+    keyed by sha256(tool + canonical args JSON), so re-running the same
+    call overwrites its entry. Writes are best-effort: callers swallow
+    failures so a broken cache never breaks the tool. Errors are not
+    cached. There is no eviction; entries accumulate until removed.
+    """
+
+    def __init__(self, cache_dir=None, stale_after=None):
+        if cache_dir is None:
+            cache_dir = os.environ.get("CITYHEAVEN_CACHE_DIR") or os.path.join(
+                os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                "cityheaven-mcp")
+        self.dir = cache_dir or None
+        if stale_after is None:
+            stale_after = float(os.environ.get(
+                "CITYHEAVEN_CACHE_STALE_SECONDS", "3600"))
+        self.stale_after = stale_after
+
+    @property
+    def enabled(self):
+        return bool(self.dir)
+
+    def _path(self, entry_id):
+        return os.path.join(self.dir, entry_id + ".json")
+
+    def put(self, tool, args, result):
+        if not self.dir:
+            return None
+        canonical = json.dumps(args or {}, sort_keys=True,
+                               ensure_ascii=False, separators=(",", ":"))
+        digest = hashlib.sha256(f"{tool}\0{canonical}".encode("utf-8")).hexdigest()
+        entry_id = f"{tool}-{digest[:16]}"
+        now = time.time()
+        title, summary = _cache_title_summary(tool, args or {}, result)
+        entry = {"id": entry_id, "tool": tool, "args": args or {},
+                 "args_hash": digest,
+                 "created_at": datetime.datetime.fromtimestamp(
+                     now, datetime.timezone.utc).isoformat(),
+                 "created_at_epoch": now, "title": title,
+                 "summary": summary, "result": result}
+        os.makedirs(self.dir, exist_ok=True)
+        tmp = self._path(entry_id) + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(entry, f, ensure_ascii=False)
+        os.replace(tmp, self._path(entry_id))
+        return entry_id
+
+    def _with_age(self, entry):
+        age = max(0.0, time.time() - float(entry.get("created_at_epoch") or 0))
+        return {**entry, "age_seconds": round(age, 1),
+                "stale": age > self.stale_after}
+
+    def _load(self, entry_id):
+        try:
+            with open(self._path(entry_id), encoding="utf-8") as f:
+                entry = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return entry if isinstance(entry, dict) and "result" in entry else None
+
+    def list(self, limit=50, tool=None):
+        """Metadata only (no result payload), newest first."""
+        if not self.dir:
+            return [], 0
+        try:
+            names = os.listdir(self.dir)
+        except OSError:
+            return [], 0
+        entries = []
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            entry = self._load(name[:-len(".json")])
+            if entry is None or (tool and entry.get("tool") != tool):
+                continue
+            meta = {k: entry.get(k) for k in
+                    ("id", "tool", "args", "args_hash", "created_at",
+                     "title", "summary")}
+            entries.append(self._with_age(
+                {**meta, "created_at_epoch": entry.get("created_at_epoch")}))
+        entries.sort(key=lambda e: e.get("created_at_epoch") or 0, reverse=True)
+        return entries[:limit], len(entries)
+
+    def get(self, entry_id):
+        if not self.dir or not _CACHE_ID_RE.match(str(entry_id or "")):
+            raise ValueError(f"cache entry not found: {entry_id}")
+        entry = self._load(entry_id)
+        if entry is None:
+            raise ValueError(f"cache entry not found: {entry_id}")
+        return self._with_age(entry)
 
 
 def _check_url(url):
@@ -634,10 +768,11 @@ def _calendar_vars(html_text):
 
 
 class CityHeavenClient:
-    def __init__(self, fetch=None):
+    def __init__(self, fetch=None, cache=None):
         self.fetch = fetch or HttpFetcher(
             min_interval=float(os.environ.get("CITYHEAVEN_MIN_INTERVAL", "2")),
             cache_ttl=float(os.environ.get("CITYHEAVEN_CACHE_TTL", "300")))
+        self.cache = cache if cache is not None else ResultCache()
 
     def _page(self, url):
         return parse_page(self.fetch(_check_url(url)), url)
@@ -645,6 +780,17 @@ class CityHeavenClient:
     # tools -------------------------------------------------------------
     def parse_girl_url(self, args):
         return parse_girl_url(args["url"])
+
+    def list_cache(self, args):
+        """Browse persisted results (metadata only, no live fetch)."""
+        limit = max(1, min(int(args.get("limit") or 50), 200))
+        entries, total = self.cache.list(limit=limit, tool=args.get("tool"))
+        return {"cache_enabled": self.cache.enabled, "count": len(entries),
+                "total": total, "entries": entries}
+
+    def get_cache(self, args):
+        """One persisted result by id from list_cache (no live fetch)."""
+        return self.cache.get(args.get("id"))
 
     def get_cast(self, args):
         info = parse_girl_url(args["url"])
@@ -983,6 +1129,18 @@ TOOLS = [
                              "time_to": {"type": "string"}, "max_checks": {"type": "integer"},
                              "only_available": {"type": "boolean",
                                                 "description": "return only casts with open slots on date/time window"}})},
+    {"name": "list_cache",
+     "description": "List persisted tool results from the on-disk result cache "
+                    "(metadata only: id/tool/args/title/summary/created_at/"
+                    "age_seconds/stale), newest first. No live fetch.",
+     "inputSchema": _schema({"limit": {"type": "integer",
+                                       "description": "max entries, 1-200, default 50"},
+                             "tool": {"type": "string",
+                                      "description": "only entries for this tool name"}})},
+    {"name": "get_cache",
+     "description": "Get one persisted tool result by id from list_cache, with "
+                    "age_seconds and stale flag. No live fetch.",
+     "inputSchema": _schema({"id": {"type": "string"}}, ["id"])},
 ]
 
 
@@ -991,4 +1149,14 @@ def call_tool(client, name, args):
     fn = getattr(client, name, None)
     if name not in {t["name"] for t in TOOLS} or fn is None:
         raise ValueError(f"unknown tool: {name}")
-    return fn(args)
+    result = fn(args)
+    # Persist successful results for list_cache/get_cache browsing.
+    # Best-effort: a cache write failure must never break the tool,
+    # and error results are not cached.
+    if name in CACHEABLE_TOOLS and isinstance(result, dict) \
+            and not result.get("error"):
+        try:
+            client.cache.put(name, args, result)
+        except Exception:
+            pass
+    return result

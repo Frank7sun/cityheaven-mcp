@@ -23,17 +23,13 @@ client)? See the [Muse setup guide](docs/claude-setup.md).
 - `get_cast` — cast page summary (age / measurements / schedule text / review count)
 - `get_availability` — open slots from the reservation calendar's `get_result` (raw JSON included). The initial calendar is week 1 only; how far ahead a shop publishes is shop-dependent (`net_reservation_display_days`), so a requested later date loads that week via the site's `changeWeek` endpoint, falling back to the monthly price calendar's day-level bookability (`daily.bookable` / `daily.min_price_yen`) when weekly detail errors
 - `find_available_casts` (set `only_available: true` to return only casts with open slots) — search/filter first, then check availability for at most the top 10 candidates
+- `list_cache` — list persisted results from the on-disk result cache (metadata only, newest first; optional `tool` filter, `limit` 1–200). No live fetch
+- `get_cache` — one persisted result by `id` from `list_cache`, with `age_seconds` / `stale`. No live fetch
 
 Only the Yoshiwara area (tokyo/A1311/A131101) is built in. For other areas,
 pass `pref` / `area1` / `area2` codes or an `area_url`.
 `list_areas` / `list_genres` are not implemented. `search_casts` and
-`find_available_casts` accept `genre` (business type: デリヘル / ソープ /
-ホテヘル / ヘルス / エステ, or a raw `bizN` code) to narrow the girl-list
-server-side, combinable with keyword tags such as ロリ (typ503).
-
-`preset: "young_only"` excludes mature-category keywords and defaults
-`age_max` to 29 (configurable; what was applied is reported in
-`filters_applied`).
+`find_available_casts` accept a `genre` argument.
 
 `search_casts` also accepts `site_sort` for server-side girl-list ordering
 (`updated`, `ranking_daily`, `entrydate`, bust/height/age ascending or
@@ -41,6 +37,21 @@ descending, plus `mygirl` / `access` / `service`). The my-girl,
 access-count, and recommended orderings are members-only on CityHeaven
 and need the optional login below; `ranking_daily` is public but covers
 only the daily-ranking subset.
+
+## Result cache
+
+Successful results of the search/detail/availability tools are persisted
+as JSON files (one per tool + arguments; re-running the same call
+overwrites its entry) so a UI can browse past results without refetching:
+`list_cache` returns metadata only (id, tool, args, title, summary,
+timestamp, `age_seconds`, `stale`), `get_cache` returns the full stored
+result. Error results are not cached, and a cache write failure never
+breaks the tool. Directory: `CITYHEAVEN_CACHE_DIR`, default
+`~/.cache/cityheaven-mcp` (on a server, point it somewhere writable by
+the service user, e.g. `/var/cache/cityheaven-mcp` with a matching
+systemd `ReadWritePaths=`). `stale` means older than
+`CITYHEAVEN_CACHE_STALE_SECONDS` (default 3600). There is no eviction;
+entries accumulate until you delete them.
 
 ## Optional login (members-only sorts)
 
@@ -103,9 +114,9 @@ pages add up.
 python3 bin/cityheaven_cli.py list-tools
 python3 bin/cityheaven_cli.py parse_girl_url --args '{"url":"https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/girlid-12345678/"}'
 python3 bin/cityheaven_cli.py search_shops --args '{"area":"yoshiwara"}'
-python3 bin/cityheaven_cli.py list_shop_casts --args '{"url":"https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/","preset":"young_only","sort":"age_asc"}'
+python3 bin/cityheaven_cli.py list_shop_casts --args '{"url":"https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/","sort":"age_asc"}'
 python3 bin/cityheaven_cli.py get_availability --args '{"url":"https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/girlid-12345678/"}'
-python3 bin/cityheaven_cli.py find_available_casts --args '{"area":"yoshiwara","preset":"young_only","max_checks":5}'
+python3 bin/cityheaven_cli.py find_available_casts --args '{"area":"yoshiwara","max_checks":5}'
 ```
 
 ## Limits and etiquette

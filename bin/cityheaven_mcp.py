@@ -21,7 +21,7 @@ def handle(client, msg):
             result = {"protocolVersion": requested if requested in SUPPORTED_PROTOCOLS
                       else SUPPORTED_PROTOCOLS[0],
                       "capabilities": {"tools": {}},
-                      "serverInfo": {"name": "cityheaven-mcp", "version": "2.0.0"},
+                      "serverInfo": {"name": "cityheaven-mcp", "version": "2.9.0"},
                       "instructions": f"Read-only unofficial CityHeaven wrapper. {BUILD_TAG}"}
         elif method == "ping":
             result = {}

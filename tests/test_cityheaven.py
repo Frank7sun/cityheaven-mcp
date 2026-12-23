@@ -3,12 +3,18 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+
+# Keep the on-disk result cache hermetic in tests.
+os.environ.setdefault("CITYHEAVEN_CACHE_DIR",
+                      tempfile.mkdtemp(prefix="cityheaven-test-cache-"))
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "bin"))
-from cityheaven_core import (CityHeavenClient, call_tool, extract_casts, extract_get_result,
-                             extract_shops, normalize_slots, parse_girl_url, parse_page)
+from cityheaven_core import (CityHeavenClient, ResultCache, call_tool, extract_casts,
+                             extract_get_result, extract_shops, normalize_slots,
+                             parse_girl_url, parse_page)
 
 FIX = os.path.join(ROOT, "tests", "fixtures")
 GIRL = "https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/girlid-12345678/"
@@ -183,7 +189,7 @@ class McpSmokeTests(unittest.TestCase):
         names = [t["name"] for t in replies[1]["result"]["tools"]]
         self.assertEqual(names, ["parse_girl_url", "search_shops", "get_shop", "search_casts",
                                  "list_shop_casts", "get_cast", "get_availability",
-                                 "find_available_casts"])
+                                 "find_available_casts", "list_cache", "get_cache"])
         self.assertEqual(replies[2]["result"]["structuredContent"]["girl_id"], "12345678")
         self.assertFalse(replies[2]["result"]["isError"])
 
@@ -212,6 +218,8 @@ class RealCalendarShapeTests(unittest.TestCase):
         self.assertEqual([(s["time"], s["status"]) for s in slots],
                          [("08:00", "unavailable"), ("13:00", "sold_out"),
                           ("16:00", "phone_only")])
+
+
 class GirlListTests(unittest.TestCase):
     """Area girl-list (女の子検索) shape verified live 2026-12-20."""
 
@@ -254,6 +262,7 @@ class SiteSortTests(unittest.TestCase):
             call_tool(client, "search_casts",
                       {"area": "吉原", "site_sort": "mygirl"})
         self.assertIn("members-only", str(cm.exception))
+
 
 class LoginTests(unittest.TestCase):
     """Optional login (v2.4): mocked opener, no network, no real credentials."""
@@ -347,3 +356,79 @@ class GenreTests(unittest.TestCase):
                          "height_max": 155, "sort": "reviews_desc"})
         self.assertIn("girl-list/biz6/typ503/", fetch.urls[0])
         self.assertEqual(out["filters_applied"]["girl_list_biz"], "biz6")
+
+
+class ResultCacheTests(unittest.TestCase):
+    """On-disk result cache: persist, list metadata, get, no error caching."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="cityheaven-cache-test-")
+        fetch = FakeFetch({"girllist": fixture("girllist.html"),
+                           "calendar": "<html>no data</html>"})
+        self.client = CityHeavenClient(fetch=fetch,
+                                       cache=ResultCache(cache_dir=self.dir))
+        self.args = {"url": "https://www.cityheaven.net/tokyo/A1311/A131101/sample-shop/",
+                     "preset": "young_only"}
+
+    def test_persist_list_get(self):
+        out = call_tool(self.client, "list_shop_casts", dict(self.args))
+        listed = call_tool(self.client, "list_cache", {})
+        self.assertTrue(listed["cache_enabled"])
+        self.assertEqual(listed["total"], 1)
+        meta = listed["entries"][0]
+        self.assertEqual(meta["tool"], "list_shop_casts")
+        self.assertEqual(meta["args"], self.args)
+        self.assertIn("count=", meta["summary"])
+        self.assertNotIn("result", meta)  # metadata only
+        self.assertFalse(meta["stale"])
+        self.assertGreaterEqual(meta["age_seconds"], 0)
+        entry = call_tool(self.client, "get_cache", {"id": meta["id"]})
+        self.assertEqual(entry["result"]["count"], out["count"])
+        self.assertEqual([c["name"] for c in entry["result"]["casts"]],
+                         [c["name"] for c in out["casts"]])
+        self.assertFalse(entry["stale"])
+
+    def test_same_args_overwrite_and_tool_filter(self):
+        call_tool(self.client, "list_shop_casts", dict(self.args))
+        call_tool(self.client, "list_shop_casts", dict(self.args))
+        self.assertEqual(call_tool(self.client, "list_cache", {})["total"], 1)
+        self.assertEqual(call_tool(self.client, "list_cache",
+                                   {"tool": "search_casts"})["total"], 0)
+        self.assertEqual(call_tool(self.client, "list_cache",
+                                   {"tool": "list_shop_casts",
+                                    "limit": 1})["count"], 1)
+
+    def test_error_result_not_cached(self):
+        out = call_tool(self.client, "get_availability",
+                        {"url": GIRL, "date": "2026-12-28"})
+        self.assertIn("error", out)
+        self.assertEqual(call_tool(self.client, "list_cache", {})["total"], 0)
+
+    def test_cache_write_failure_does_not_break_tool(self):
+        blocker = os.path.join(self.dir, "not-a-dir")
+        with open(blocker, "w") as f:
+            f.write("x")
+        client = CityHeavenClient(
+            fetch=FakeFetch({"girllist": fixture("girllist.html")}),
+            cache=ResultCache(cache_dir=os.path.join(blocker, "sub")))
+        out = call_tool(client, "list_shop_casts", dict(self.args))
+        self.assertGreater(out["count"], 0)
+        self.assertEqual(call_tool(client, "list_cache", {})["total"], 0)
+
+    def test_get_cache_unknown_and_traversal_ids(self):
+        for bad in ("list_shop_casts-0000000000000000", "../etc/passwd", ""):
+            with self.assertRaises(ValueError):
+                call_tool(self.client, "get_cache", {"id": bad})
+
+    def test_stale_flag(self):
+        call_tool(self.client, "list_shop_casts", dict(self.args))
+        meta = call_tool(self.client, "list_cache", {})["entries"][0]
+        path = os.path.join(self.dir, meta["id"] + ".json")
+        with open(path, encoding="utf-8") as f:
+            entry = json.load(f)
+        entry["created_at_epoch"] -= 7200  # 2h old, stale_after=3600
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(entry, f)
+        aged = call_tool(self.client, "get_cache", {"id": meta["id"]})
+        self.assertTrue(aged["stale"])
+        self.assertGreater(aged["age_seconds"], 7000)
